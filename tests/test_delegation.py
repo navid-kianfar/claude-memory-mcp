@@ -540,6 +540,25 @@ class TestTheDispatchScript:
         assert out["permissionDecisionReason"]
         assert "additionalContext" not in out
 
+    def test_advise_reaches_the_model_without_a_permission_decision(self):
+        """ZCode and dsh: guidance in context, never a prompt that waits on a
+        person who may be away from the machine."""
+        with _daemon('{"decision": "advise", "context": "wait"}') as (port, _seen):
+            result = _run(PAYLOAD, port)
+
+        assert result.returncode == 0, result.stderr
+        assert json.loads(result.stdout) == {
+            "hookSpecificOutput": {
+                "hookEventName": "PreToolUse", "additionalContext": "wait",
+            }
+        }
+
+    def test_advise_with_no_text_says_nothing(self):
+        with _daemon('{"decision": "advise"}') as (port, _seen):
+            result = _run(PAYLOAD, port)
+
+        assert (result.returncode, result.stdout, result.stderr) == (0, "", "")
+
     def test_the_off_switch_silences_the_prompt_not_the_ledger(self):
         with _daemon('{"decision": "ask", "reason": "r"}') as (port, seen):
             result = _run(PAYLOAD, port, MEMORY_MCP_NO_GATE="1")

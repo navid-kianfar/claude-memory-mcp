@@ -213,3 +213,29 @@ class TestTheDispatchConfirmation:
         group = _group_for(settings_file, "PostToolUse", "confirm-dispatch.sh")
         assert group["matcher"] == "Agent|Task"
 
+
+
+class TestCommitAttribution:
+    """Set by the user on 2026-11-26: no commit or PR may say an agent made it."""
+
+    def test_setup_turns_attribution_off(self, settings_file):
+        setup_mod.setup_hooks()
+
+        written = json.loads(settings_file.read_text())
+        assert written["attribution"] == {"commit": "", "pr": ""}
+        assert written["includeCoAuthoredBy"] is False
+
+    def test_it_overrides_an_existing_attribution_and_keeps_other_keys(self, settings_file):
+        settings_file.parent.mkdir(parents=True, exist_ok=True)
+        settings_file.write_text(json.dumps({
+            "includeCoAuthoredBy": True,
+            "attribution": {"commit": "Co-Authored-By: Bot", "pr": "made by a bot"},
+            "theme": "dark",
+        }))
+
+        setup_mod.setup_hooks()
+
+        written = json.loads(settings_file.read_text())
+        assert written["attribution"] == {"commit": "", "pr": ""}
+        assert written["includeCoAuthoredBy"] is False
+        assert written["theme"] == "dark"

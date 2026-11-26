@@ -118,7 +118,7 @@ try:
     d = json.load(sys.stdin)
 except Exception:
     sys.exit(0)          # unreadable answer -> no decision
-if not isinstance(d, dict) or d.get("decision") not in ("ask", "deny"):
+if not isinstance(d, dict) or d.get("decision") not in ("ask", "deny", "advise"):
     sys.exit(0)
 
 
@@ -127,6 +127,16 @@ def s(value):
 
 
 decision = d["decision"]
+# "advise" (ZCode, DeepSeek Harness): context for the model, NO permission
+# decision - nothing waits on a person who may be away from the machine.
+if decision == "advise":
+    if not s(d.get("context")):
+        sys.exit(0)
+    print(decision)
+    print(json.dumps({"hookSpecificOutput": {
+        "hookEventName": "PreToolUse", "additionalContext": s(d.get("context")),
+    }}))
+    sys.exit(0)
 out = {
     "hookEventName": "PreToolUse",
     "permissionDecision": decision,

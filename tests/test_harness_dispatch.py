@@ -139,8 +139,22 @@ class TestTheRouteOnDsh:
             for n in range(1, MAX_RUNNING_PER_KIND + 2)
         ]
         assert answers[:MAX_RUNNING_PER_KIND] == [{}] * MAX_RUNNING_PER_KIND
-        assert answers[-1]["decision"] == "ask"
-        assert running_dispatches("s1", "python") == MAX_RUNNING_PER_KIND
+        # dsh never prompts (user, 2026-11-26): over the limit the lead is
+        # advised in context, and the dispatch runs and is counted.
+        assert answers[-1]["decision"] == "advise"
+        assert "at most" in answers[-1]["context"]
+        assert running_dispatches("s1", "python") == MAX_RUNNING_PER_KIND + 1
+
+    @pytest.mark.parametrize("harness, decision", [
+        ("claude", "ask"), ("zcode", "advise"), ("deepseek", "advise"),
+    ])
+    def test_only_claude_puts_a_prompt_in_front_of_the_user(self, harness, decision):
+        answers = [
+            _dispatch(session_id="s1", cwd="/nowhere", subagent_type="python",
+                      harness=harness)
+            for _ in range(MAX_RUNNING_PER_KIND + 1)
+        ]
+        assert answers[-1]["decision"] == decision
 
     def test_an_unnamed_fork_is_recorded_and_never_gated(self):
         answers = [

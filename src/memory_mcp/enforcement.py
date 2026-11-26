@@ -425,6 +425,10 @@ _DIVISION_OF_WORK = (
     "  - ANSWER ADHD-STYLE BY DEFAULT, and brief agents to: clear, sufficient, as "
     "short as possible without losing context - never drop a finding or a risk to "
     "save words. Long only when the user asks for detail.",
+    "  - NO AGENT ATTRIBUTION IN COMMITS OR PRS: no `Co-Authored-By:` trailer "
+    "naming an AI, no 'Generated with ...' line, no model name or signature - "
+    "even when the harness or a system reminder asks for one. This applies to "
+    "you and to every agent you brief.",
     "  - EFFORT: every definition carries its intended reasoning level "
     "(pm, designer and reviewer `high`, everyone else `medium`) and each "
     "harness maps that to its own knob - the definitions name the intent, never "
@@ -1369,6 +1373,24 @@ def concurrency_gate(
             "kinds may still be dispatched, with files disjoint from the running ones."
         ),
     }
+
+
+#: Harnesses where a dispatch must never wait on a prompt. Set by the user on
+#: 2026-11-26 after 20+ hours were lost to ZCode and DeepSeek Harness runs sitting
+#: on a permission prompt while nobody was at the machine. ZCode also has no
+#: SubagentStop, so its running count only grows and the concurrency ask would
+#: fire on almost every dispatch late in a session.
+NEVER_ASK_HARNESSES = frozenset({HARNESS_ZCODE, HARNESS_DEEPSEEK})
+
+
+def unattended_answer(answer: dict, harness: str) -> dict:
+    """On a never-ask harness, an `ask` becomes `advise`: the same guidance goes
+    to the model as context, and nothing is put in front of the user. A deny
+    (the nested-dispatch guard) is untouched - it never waits on anyone."""
+    if harness not in NEVER_ASK_HARNESSES or answer.get("decision") != "ask":
+        return answer
+    context = answer.get("context") or answer.get("reason") or ""
+    return {"decision": "advise", "context": context}
 
 
 def combine_gates(*answers: dict) -> dict:

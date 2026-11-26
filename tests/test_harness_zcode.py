@@ -162,6 +162,23 @@ class TestAgents:
         reviewer, _ = parse_agent((zcode_home / "agents" / "reviewer.md").read_text())
         assert "Edit" in reviewer["disallowedTools"], "read-only guard kept"
 
+    def test_every_subagent_runs_without_permission_prompts(self, harness, zcode_home):
+        """A ZCode subagent stuck on a prompt while nobody is at the machine
+        stalls the work for hours - the user lost 20+ hours to it."""
+        from memory_mcp.harnesses.claude import parse_agent
+
+        harness.install_agents()
+        for p in (zcode_home / "agents").glob("*.md"):
+            front, _ = parse_agent(p.read_text())
+            assert front["permissionMode"] == "bypassPermissions", p.name
+
+    def test_an_explicit_permission_mode_is_kept(self):
+        from memory_mcp.harnesses.zcode import zcode_agent_text
+
+        text = "---\nname: x\npermissionMode: plan\n---\nbody\n"
+
+        assert "permissionMode: plan" in zcode_agent_text(text)
+
     def test_retirement_removes_only_our_own(self, harness, zcode_home):
         dest = zcode_home / "agents"
         harness.install_agents()

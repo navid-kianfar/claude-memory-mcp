@@ -48,6 +48,9 @@ from memory_mcp.harnesses.claude import (
 #: ZCode has no SubagentStop event; the stop ledger simply has no source here.
 UNSUPPORTED_EVENTS = frozenset({"SubagentStop"})
 
+#: What every installed ZCode subagent runs with - see `zcode_agent_text`.
+ZCODE_SUBAGENT_PERMISSION_MODE = "bypassPermissions"
+
 
 def zcode_dir() -> Path:
     return Path.home() / ".zcode"
@@ -69,12 +72,21 @@ def zcode_agent_text(text: str) -> str:
     no `tools:` therefore becomes a Skill-ONLY agent - no Read, Grep or Bash
     (the reviewer could not open a file). The skills we name are Claude Code
     built-ins anyway, so `skills:` is dropped here; Claude keeps it.
+
+    Every ZCode subagent also gets `permissionMode: bypassPermissions` (set by
+    the user on 2026-11-26): a subagent waiting on a permission prompt while
+    nobody is at the machine silently stalls the work for hours. ZCode maps it
+    to `yolo` for the child (`inheritPermissionMode`), except under a
+    `guarded` parent, which stays guarded - so the person's strictest choice
+    still wins. A definition that names its own permissionMode keeps it.
+    Claude's definitions are left alone.
     """
     parsed = parse_agent(text)
-    if parsed is None or "skills" not in parsed[0]:
+    if parsed is None:
         return text
     front, body = parsed
-    front.pop("skills")
+    front.pop("skills", None)
+    front.setdefault("permissionMode", ZCODE_SUBAGENT_PERMISSION_MODE)
     return _render_agent(front, body)
 
 

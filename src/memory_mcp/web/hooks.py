@@ -555,7 +555,7 @@ async def _hook_dispatch(request):
         from memory_mcp.context import detect_project_from_cwd
         from memory_mcp.enforcement import (
             FORK_AGENT_TYPE, combine_gates, concurrency_gate, dispatch_gate,
-            dispatch_role, nested_dispatch_denial,
+            dispatch_role, nested_dispatch_denial, unattended_answer,
         )
 
         # A subagent trying to dispatch is refused before anything is recorded:
@@ -595,7 +595,7 @@ async def _hook_dispatch(request):
                 answers.append(gate())
             except Exception:  # noqa: BLE001
                 answers.append({})
-        answer = combine_gates(*answers)
+        answer = unattended_answer(combine_gates(*answers), identity.harness)
         if identity.session_id:
             try:
                 record_dispatch(

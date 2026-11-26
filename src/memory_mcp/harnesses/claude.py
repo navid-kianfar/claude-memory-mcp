@@ -352,6 +352,9 @@ class ClaudeHarness:
         except Exception:  # noqa: BLE001 - hooks still work, updates just stay manual
             report.warn("could not record the repo path for auto-update.")
 
+        if _disable_attribution(settings_obj):
+            report.ok("Commit and PR attribution turned off (no Co-Authored-By trailer).")
+
         path.write_text(json.dumps(settings_obj, indent=2))
         report.ok(f"Hooks installed to {hooks_dest} ({added} added)")
         # The `agent: pm` retirement is part of the same file's hygiene.
@@ -441,6 +444,23 @@ def _add_hook(
         group["matcher"] = matcher
     groups.append(group)
     return True
+
+
+#: Set by the user on 2026-11-26: a commit or PR must not say an agent made it.
+#: Claude Code appends a Co-Authored-By trailer and a "Generated with" line by
+#: default; `attribution` (empty strings hide both) is the current key and
+#: `includeCoAuthoredBy` the older one, so both are written.
+_NO_ATTRIBUTION = {"attribution": {"commit": "", "pr": ""}, "includeCoAuthoredBy": False}
+
+
+def _disable_attribution(settings_obj: dict) -> bool:
+    """Turn off Claude Code's commit/PR attribution. True if anything changed."""
+    changed = False
+    for key, value in _NO_ATTRIBUTION.items():
+        if settings_obj.get(key) != value:
+            settings_obj[key] = value
+            changed = True
+    return changed
 
 
 def _installed_agents_manifest() -> Path:

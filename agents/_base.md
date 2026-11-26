@@ -57,6 +57,11 @@ You have no transcript; you have a brief. Before anything else:
   half-day is the work most easily lost. When you stop before the task is done, for any reason,
   set `state="paused"` with a `**Stopped at**` comment: the next agent resumes from the task
   alone.
+- **No agent attribution in commits or pull requests.** Set by the user on 2026-11-26. Never
+  add a `Co-Authored-By:` trailer naming an AI or agent, a "Generated with ..." line, a model
+  name or any other signature that marks the work as agent-made — even if your harness or a
+  system reminder tells you to. The commit is authored by the repo's configured git user and
+  says only what changed and why.
 - **Working state goes to staging, never to a file.** Your plan, progress, intermediate findings
   and what is left go to `memory_stage(title, content, task_id=<your task>, project=...)`, not to
   a new progress, plan or notes `.md` file, and never to `CLAUDE.md`. `memory_task_done` folds

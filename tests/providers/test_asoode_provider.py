@@ -39,6 +39,8 @@ class FakeAsoodeClient:
         self.lists_created: list[tuple] = []
         self.lists_edited: list[tuple] = []
         self.bulk_requests: list[tuple] = []
+        self.board_reads: list[tuple[str, dict]] = []
+        self.detail_reads: list[tuple[str, dict]] = []
         self._n = 0
 
     def _next(self, prefix):
@@ -73,8 +75,24 @@ class FakeAsoodeClient:
                 return b
         return None
 
-    def fetch_work_package(self, package_id):
-        return self.boards.get(package_id)
+    def fetch_work_package(self, package_id, **options):
+        """The summary view is a projection: labels lose their colour, and
+        nothing but the documented keys comes back."""
+        self.board_reads.append((package_id, options))
+        board = self.boards.get(package_id)
+        if board is None or options.get("view") != "summary":
+            return board
+        return {
+            "id": board["id"], "title": board["title"], "projectId": board["projectId"],
+            "progress": 0,
+            "labels": [{"id": l["id"], "title": l["title"]} for l in board.get("labels") or []],
+            "members": [],
+            "lists": [
+                {"id": l["id"], "title": l["title"], "order": n,
+                 "tasks": [{"id": t["id"], "title": t["title"]} for t in l["tasks"]]}
+                for n, l in enumerate(board["lists"])
+            ],
+        }
 
     def create_work_package(self, project_id, title, *, description="",
                             external_ref=None, board_template=5):
@@ -173,10 +191,26 @@ class FakeAsoodeClient:
         self.labels_created.append((package_id, title, color))
         return {"id": lid, "title": title, "color": color}
 
-    def task_detail(self, task_id):
+    # include_* flag -> the key asoode leaves OUT of the detail when it is False.
+    _DETAIL_KEYS = {
+        "include_description": "description",
+        "include_comments": "comments",
+        "include_sub_tasks": "subTasks",
+        "include_attachments": "attachments",
+        "include_time_spents": "timeSpents",
+        "include_votes": "votes",
+        "include_custom_fields": "customFields",
+    }
+
+    def task_detail(self, task_id, **options):
+        self.detail_reads.append((task_id, options))
         if task_id not in self.tasks:
             raise AsoodeError(f"no task {task_id}", status=404)
-        return self.tasks[task_id]
+        task = self.tasks[task_id]
+        if not options:
+            return task
+        excluded = {key for flag, key in self._DETAIL_KEYS.items() if options.get(flag) is False}
+        return {k: v for k, v in task.items() if k not in excluded}
 
     def add_task_label(self, task_id, label_id):
         # Actually ATTACH it. The fake used to only record the call, so a

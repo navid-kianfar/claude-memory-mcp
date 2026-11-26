@@ -33,12 +33,15 @@ import contextlib
 import logging
 from collections.abc import Sequence
 from datetime import datetime, timezone
+from types import MappingProxyType
 
 from memory_mcp.asoode_client import (
     ORDINAL_TO_STATE,
     PRIORITY_TO_OBJECTIVE,
     STATE_TO_ORDINAL,
     STATUS_DUPLICATE,
+    VIEW_FULL,
+    VIEW_SUMMARY,
     AsoodeClient,
     AsoodeError,
 )
@@ -101,6 +104,29 @@ MAX_CHANGE_PAGES = 50
 logger = logging.getLogger(__name__)
 
 ROLE_LABEL_PREFIX = "agent:"
+
+# Lean reads (asoode 2026-11-26). A call site that needs one collection off a
+# card asks for the full view with every optional collection switched off and
+# turns its own back on. Labels are not optional in the full view, which is why
+# it - not the summary - serves set_role_label: summary labels are bare titles.
+# On a server that predates the options the client falls back to the full
+# payload, which carries everything these readers need.
+_DETAIL_BARE = MappingProxyType({
+    "view": VIEW_FULL,
+    "include_description": False,
+    "include_comments": False,
+    "include_sub_tasks": False,
+    "include_attachments": False,
+    "include_time_spents": False,
+    "include_votes": False,
+    "include_custom_fields": False,
+})
+_DETAIL_ATTACHMENTS = MappingProxyType({**_DETAIL_BARE, "include_attachments": True})
+_DETAIL_TIME_SPENTS = MappingProxyType({**_DETAIL_BARE, "include_time_spents": True})
+
+# The board summary carries projectId and labels as {id, title} - no colour, so
+# role_label_plan stays on the full board.
+_BOARD_SUMMARY = MappingProxyType({"view": VIEW_SUMMARY})
 
 # asoode's LABEL palette - the twenty swatches its label picker offers
 # (COLOR_PALETTE in the frontend's WpSettingsPanel.tsx). Deliberately NOT the
@@ -362,7 +388,7 @@ class AsoodeProvider:
         remove = [l.strip() for l in remove if l and l.strip() and not l.startswith(ROLE_LABEL_PREFIX)]
         if not add and not remove:
             return
-        board = self.client.fetch_work_package(container_id) or {}
+        board = self.client.fetch_work_package(container_id, **_BOARD_SUMMARY) or {}
         existing = {
             (lbl.get("title") or "").strip().lower(): lbl.get("id")
             for lbl in (board.get("labels") or [])
@@ -421,14 +447,14 @@ class AsoodeProvider:
         wanted = (filename or "").strip().lower()
         if not wanted:
             return
-        detail = self.client.task_detail(task_id) or {}
+        detail = self.client.task_detail(task_id, **_DETAIL_ATTACHMENTS) or {}
         for attachment in detail.get("attachments") or []:
             if (attachment.get("title") or "").strip().lower() == wanted and attachment.get("id"):
                 self.client.remove_attachment(attachment["id"])
 
     def _members(self, container_id: str) -> list[dict]:
         """The people who can be assigned on this board's project."""
-        board = self.client.fetch_work_package(container_id) or {}
+        board = self.client.fetch_work_package(container_id, **_BOARD_SUMMARY) or {}
         project_id = board.get("projectId")
         if not project_id:
             return []
@@ -575,13 +601,13 @@ class AsoodeProvider:
           also became VISIBLE noise the moment tool responses started reporting
           `last_error`. A role write that changes nothing must now do nothing.
         """
-        board = self.client.fetch_work_package(container_id) or {}
+        board = self.client.fetch_work_package(container_id, **_BOARD_SUMMARY) or {}
         catalogue = {
             (lbl.get("title") or ""): lbl.get("id")
             for lbl in (board.get("labels") or [])
             if lbl.get("id")
         }
-        detail = self.client.task_detail(task_id) or {}
+        detail = self.client.task_detail(task_id, **_DETAIL_BARE) or {}
         on_task = {
             (lbl.get("title") or ""): lbl.get("id")
             for lbl in (detail.get("labels") or [])
@@ -687,7 +713,7 @@ class AsoodeProvider:
         returned its stretch as `{id, begin, end, manual, userId, taskId, diff,
         member, ...}` with `begin`/`end` as ISO instants ending in `Z`.
         """
-        detail = self.client.task_detail(task_id)
+        detail = self.client.task_detail(task_id, **_DETAIL_TIME_SPENTS) or {}
         items = detail.get("timeSpents") or ()
         entries = (_to_time_entry(item) for item in items)
         return tuple(entry for entry in entries if entry is not None)

@@ -61,6 +61,39 @@ BULK_IDS_MAX = 500
 # The action `type`s POST /tasks/bulk accepts (BULK_TASK_ACTION_TYPES, same file).
 BULK_ACTION_TYPES = frozenset({"archive", "unarchive", "move", "set-state", "remove"})
 
+# POST /tasks/summary takes at most this many ids per call; a longer list is
+# sent in chunks.
+SUMMARY_IDS_MAX = 100
+
+# The lean read options asoode added on 2026-11-26, snake_case kwarg -> camelCase
+# body key, per route. Each `include*` flag overrides the view's default, and a
+# key the flags exclude is LEFT OUT of the answer rather than sent as [].
+VIEW_FULL = "full"
+VIEW_SUMMARY = "summary"
+TASK_DETAIL_OPTIONS = {
+    "view": "view",
+    "include_description": "includeDescription",
+    "include_comments": "includeComments",
+    "comments_take": "commentsTake",
+    "include_sub_tasks": "includeSubTasks",
+    "sub_tasks_view": "subTasksView",
+    "include_attachments": "includeAttachments",
+    "include_time_spents": "includeTimeSpents",
+    "include_votes": "includeVotes",
+    "include_custom_fields": "includeCustomFields",
+}
+WORK_PACKAGE_OPTIONS = {
+    "view": "view",
+    "states": "states",
+    "list_id": "listId",
+    "include_description": "includeDescription",
+    "include_sub_tasks": "includeSubTasks",
+}
+
+# How a server that predates the lean options refuses them: a 400/422 from the
+# validation pipe, or a 2xx envelope carrying status 7 (Validation).
+VALIDATION_HTTP_STATUSES = frozenset({400, 422})
+
 # OperationResultStatus (packages/shared/src/enums/core.enum.ts) - 2 is Success;
 # the rest are why not. Verified against the enum on 2026-09-05: an earlier copy
 # of this table was off by one for 1, 3 and 4, so a Duplicate read as "access
@@ -69,6 +102,7 @@ STATUS_PENDING = 1
 STATUS_SUCCESS = 2
 STATUS_NOT_FOUND = 3
 STATUS_DUPLICATE = 4
+STATUS_VALIDATION = 7
 _STATUS_MESSAGE = {
     STATUS_PENDING: "pending",
     STATUS_NOT_FOUND: "not found",
@@ -93,9 +127,19 @@ class AsoodeError(ProviderError):
     the NUMBER, never the message text.
     """
 
-    def __init__(self, message: str, status: int | None = None):
+    def __init__(self, message: str, status: int | None = None,
+                 http_status: int | None = None):
         super().__init__(message)
         self.status = status
+        self.http_status = http_status
+
+    @property
+    def is_validation(self) -> bool:
+        """The server refused the request's shape, not the operation."""
+        return (
+            self.status == STATUS_VALIDATION
+            or self.http_status in VALIDATION_HTTP_STATUSES
+        )
 
 
 class AsoodeAuthError(AsoodeError, ProviderAuthError):
@@ -116,6 +160,9 @@ class AsoodeClient:
         self._base = base_url.rstrip("/")
         self._token = token
         self._timeout = timeout
+        # None until a lean request has been answered; False once a server that
+        # predates the lean options has refused one, so later reads stop asking.
+        self._lean_supported: bool | None = None
 
     @property
     def base_url(self) -> str:
@@ -158,7 +205,10 @@ class AsoodeClient:
                 f"asoode {resp.status_code} on {path}: {resp.text[:300]}"
             )
         if resp.status_code >= 400:
-            raise AsoodeError(f"asoode {resp.status_code} on {path}: {resp.text[:300]}")
+            raise AsoodeError(
+                f"asoode {resp.status_code} on {path}: {resp.text[:300]}",
+                http_status=resp.status_code,
+            )
 
         try:
             payload = resp.json()
@@ -180,6 +230,45 @@ class AsoodeClient:
                 )
             return payload.get("data")
         return payload
+
+    def _post_lean(self, path: str, lean: dict, base: dict | None = None) -> Any:
+        """POST `base` plus the lean options, falling back to `base` alone.
+
+        The lean options are additive: an older server answers the same route
+        with the full payload when they are absent. If it refuses them as a
+        validation error, the call is retried once without them and the client
+        remembers, so the next read does not pay for a second round trip.
+        """
+        plain = base or {}
+        if not lean or self._lean_supported is False:
+            return self._post(path, plain)
+        lean_body = {**plain, **lean}
+        try:
+            data = self._post(path, lean_body)
+        except AsoodeError as e:
+            if not e.is_validation:
+                raise
+            self._lean_supported = False
+            return self._post(path, plain)
+        self._lean_supported = True
+        return data
+
+    @staticmethod
+    def _lean_body(options: dict, allowed: dict[str, str]) -> dict:
+        """Map snake_case kwargs onto the route's camelCase keys, dropping None.
+
+        An unknown option is a programming error, raised before anything is
+        sent - a misspelt flag would otherwise be silently ignored, or refused
+        by the server and mistaken for an old deployment.
+        """
+        unknown = sorted(set(options) - set(allowed))
+        if unknown:
+            raise TypeError(f"unknown asoode read option(s): {', '.join(unknown)}")
+        return {
+            allowed[name]: value
+            for name, value in options.items()
+            if value is not None
+        }
 
     # ---------- projects ----------
 
@@ -265,8 +354,16 @@ class AsoodeClient:
                 })
         return boards
 
-    def fetch_work_package(self, package_id: str) -> dict:
-        return self._post(f"/work-packages/fetch/{package_id}")
+    def fetch_work_package(self, package_id: str, **options: Any) -> dict:
+        """POST /work-packages/fetch/:id.
+
+        Options (WORK_PACKAGE_OPTIONS): `view="summary"` answers {id, title,
+        projectId, progress, labels: [{id, title}], members, lists: [{..., tasks:
+        TaskSummary[]}]} - label colours and full task rows are NOT in it.
+        No options, or an older server, answers the full board.
+        """
+        lean = self._lean_body(options, WORK_PACKAGE_OPTIONS)
+        return self._post_lean(f"/work-packages/fetch/{package_id}", lean)
 
     # ---------- tasks ----------
 
@@ -335,10 +432,39 @@ class AsoodeClient:
         the board's formatMinutes() renders (WpBoardCard.tsx:298)."""
         return self._post(f"/tasks/{task_id}/estimated", {"estimatedTime": int(minutes)})
 
-    def task_detail(self, task_id: str) -> dict:
+    def task_detail(self, task_id: str, **options: Any) -> dict:
         """POST /tasks/:id/detail - the full view model: members, labels,
-        attachments, timeSpents, subTasks, externalRef."""
-        return self._post(f"/tasks/{task_id}/detail") or {}
+        attachments, timeSpents, subTasks, externalRef.
+
+        Options (TASK_DETAIL_OPTIONS) narrow it; a key they exclude is absent
+        from the answer, so read every collection with `.get(...) or []`. An
+        older server ignores nothing and refuses them - then the full model
+        comes back (see `_post_lean`).
+        """
+        lean = self._lean_body(options, TASK_DETAIL_OPTIONS)
+        return self._post_lean(f"/tasks/{task_id}/detail", lean) or {}
+
+    def tasks_summary(
+        self, ids: Sequence[str], include_description: bool = False,
+    ) -> dict:
+        """POST /tasks/summary - TaskSummary rows for many ids at once.
+
+        Returns {tasks: TaskSummary[] in request order, missing: [ids]}, chunked
+        at SUMMARY_IDS_MAX. The route is new: an older server has no such path
+        and this raises, there is no full-payload fallback to fall back to.
+        """
+        unique = tuple(dict.fromkeys(i for i in ids if i))
+        tasks: list[dict] = []
+        missing: list[str] = []
+        for start in range(0, len(unique), SUMMARY_IDS_MAX):
+            chunk = unique[start:start + SUMMARY_IDS_MAX]
+            body: dict[str, Any] = {"ids": list(chunk)}
+            if include_description:
+                body["includeDescription"] = True
+            data = self._post("/tasks/summary", body) or {}
+            tasks.extend(data.get("tasks") or [])
+            missing.extend(data.get("missing") or [])
+        return {"tasks": tasks, "missing": missing}
 
     def find_task_by_external_ref(self, package_id: str, external_ref: str) -> dict | None:
         """POST /tasks/by-external-ref {packageId, externalRef}, or None."""
@@ -581,14 +707,17 @@ class AsoodeClient:
             body["packageId"] = package_id
         return self._post("/tasks/changes", body)
 
-    def kartabl(self, **filters) -> Any:
+    def kartabl(self, view: str | None = None, **filters: Any) -> Any:
         """Tasks assigned to this token's user.
 
         `updatedSince` makes it a change feed, which is what the inbound
         reconcile poll uses; `states`, `take` and `skip` narrow it further.
+        `view="summary"` answers {tasks: TaskSummary[], total}; an older server
+        that refuses it is asked again with the filters alone.
         """
         body = {k: v for k, v in filters.items() if v is not None}
-        return self._post("/tasks/kartabl", body)
+        lean = {"view": view} if view else {}
+        return self._post_lean("/tasks/kartabl", lean, body)
 
     def socket_ticket(self) -> dict:
         """Exchange the PAT for a short-lived socket ticket.

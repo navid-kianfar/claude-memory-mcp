@@ -428,6 +428,99 @@ def shutdown_databases(timeout: float = CLOSE_DRAIN_SECONDS) -> int:
 atexit.register(shutdown_databases)
 
 
+# THE SEGFAULT ON RESTART AFTER A SIGKILL (2026-11-27, duckdb 1.5.6; 2.0.1 turns
+# it into "FATAL: Attempted to dereference shared_ptr that is NULL").
+#
+# Opening a file whose WAL holds index work buffers that work for unbound
+# indexes; the first CHECKPOINT applies it (`TableIndexList::Bind` ->
+# `BoundIndex::ApplyBufferedReplays` -> `BoundIndex::Delete`), and sometimes a
+# buffered delete misses and DuckDB segfaults formatting the error
+# (`DataChunk::ToString`). tests/test_db_crash_stress.py hit it in 10 of 320
+# reopens under load. It is NOT a property of the file: the same crash-left
+# bytes replayed cleanly 50 times out of 50. Loading vss before the replay and
+# a one-thread connection both still crash - it is upstream (duckdb#26814,
+# #27397, #28270 are open in this code).
+#
+# In the daemon it killed the whole process, and launchd restarted it into the
+# same WAL. So the replay runs in a CHILD first, retried: a crash costs a child,
+# and the in-process open that follows finds an empty WAL. Only when every
+# attempt dies is the WAL moved aside - kept on disk, never deleted - and the
+# file opened at its last checkpoint, which loses the unflushed tail but never
+# loops.
+_REPLAY = (
+    "import duckdb, sys\n"
+    "c = duckdb.connect(sys.argv[1])\n"
+    "try:\n"
+    "    c.execute('LOAD vss'); c.execute('SET hnsw_enable_experimental_persistence = true')\n"
+    "except Exception:\n"
+    "    pass\n"
+    # Explicit, before the close's implicit one - see _checkpoint_after_replay.
+    "c.execute('CHECKPOINT')\n"
+    "c.close()\n"
+    "print('ok', flush=True)\n"
+)
+REPLAY_ATTEMPTS = 5
+REPLAY_TIMEOUT_SECONDS = 120.0
+
+
+def _wal_path(db_path: Path) -> Path:
+    return Path(f"{db_path}.wal")
+
+
+def replay_wal_in_child(
+    db_path: Path, attempts: int = REPLAY_ATTEMPTS,
+    timeout: float = REPLAY_TIMEOUT_SECONDS,
+) -> str:
+    """Replay and checkpoint `db_path`'s WAL in a child process.
+
+    Returns what happened: "none" (no WAL to replay), "replayed", or
+    "moved-aside" (every attempt crashed; the WAL now sits next to the file as
+    `<name>.wal.unreplayable-<utc stamp>`). Must run before this process opens
+    the file - the caller holds the open locks.
+    """
+    import subprocess
+    import sys
+    from datetime import datetime, timezone
+
+    wal = _wal_path(db_path)
+    if not wal.exists() or wal.stat().st_size == 0:
+        return "none"
+    last = ""
+    for attempt in range(1, attempts + 1):
+        try:
+            result = subprocess.run(
+                [sys.executable, "-I", "-c", _REPLAY, str(db_path)],
+                capture_output=True, text=True, timeout=timeout,
+            )
+        except subprocess.TimeoutExpired:
+            last = f"timed out after {timeout:.0f}s"
+        else:
+            if result.returncode == 0 and "ok" in result.stdout:
+                if attempt > 1:
+                    log.warning(
+                        "%s: WAL replay succeeded on attempt %d of %d",
+                        db_path.name, attempt, attempts,
+                    )
+                return "replayed"
+            last = (
+                f"exit {result.returncode}: "
+                f"{(result.stderr or result.stdout).strip()[-500:]}"
+            )
+        log.warning(
+            "%s: WAL replay attempt %d of %d failed (%s)",
+            db_path.name, attempt, attempts, last,
+        )
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    aside = wal.with_name(f"{wal.name}.unreplayable-{stamp}")
+    wal.rename(aside)
+    log.error(
+        "%s: the WAL crashed duckdb on all %d replay attempts (%s). It was moved "
+        "to %s and the database opens at its last checkpoint: writes since then "
+        "are not in it.", db_path.name, attempts, last, aside.name,
+    )
+    return "moved-aside"
+
+
 def _ensure_initialized(db_path: Path) -> None:
     """Initialize DB schema if needed (only once per path per process).
 
@@ -444,6 +537,8 @@ def _ensure_initialized(db_path: Path) -> None:
             return
 
         is_new = not db_path.exists()
+        if not is_new:
+            replay_wal_in_child(db_path)
         conn = duckdb.connect(str(db_path))
         try:
             if not is_new:

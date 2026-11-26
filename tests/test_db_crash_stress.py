@@ -101,20 +101,6 @@ close_all_databases()
 print("ok")
 '''
 
-_CHECKPOINT = (
-    "import duckdb, sys\n"
-    "c = duckdb.connect(sys.argv[1])\n"
-    "try:\n"
-    "    c.execute('LOAD vss')\n"
-    "    c.execute('SET hnsw_enable_experimental_persistence = true')\n"
-    "except Exception:\n"
-    "    pass\n"
-    "c.execute('CHECKPOINT')\n"
-    "c.close()\n"
-    "print('ok')\n"
-)
-
-
 def _copy_with_wal(src: Path, dst: Path) -> None:
     shutil.copyfile(src, dst)
     wal = Path(f"{src}.wal")
@@ -360,20 +346,6 @@ def _db_path(slug: str) -> Path:
     return settings.projects_dir / f"{slug}.duckdb"
 
 
-def _xfail_on_native_crash(result: subprocess.CompletedProcess, step: str) -> None:
-    """A SIGSEGV here is DuckDB's own native crash on CHECKPOINT of a WAL left
-    by SIGKILL with HNSW indexes in the catalog (experimental vss persistence),
-    not a stale index. It is intermittent on the CI runner - one run in six
-    since v0.21 - and red-lighting every release on an upstream crash hides the
-    failures that are ours. Reported as xfail with the step named, so it stays
-    visible; any other non-zero exit still fails."""
-    if result.returncode == -signal.SIGSEGV:
-        pytest.xfail(
-            f"duckdb segfaulted during the {step} (SIGSEGV, upstream native "
-            "crash on a crash-left WAL with HNSW indexes)"
-        )
-
-
 def _reopen_as_the_daemon_does(slug: str) -> None:
     """Open the file the way a restarted daemon does, and close it the way exit
     does: `_ensure_initialized` connects to the existing file (replaying its
@@ -390,7 +362,6 @@ def _reopen_as_the_daemon_does(slug: str) -> None:
         [sys.executable, "-c", _REOPEN, slug],
         capture_output=True, text=True, timeout=120, env=_child_env(),
     )
-    _xfail_on_native_crash(result, "daemon-style reopen")
     assert result.returncode == 0 and "ok" in result.stdout, (
         f"the daemon-style reopen did not come back clean "
         f"(returncode {result.returncode}): "
@@ -400,21 +371,13 @@ def _reopen_as_the_daemon_does(slug: str) -> None:
 
 def _checkpoint_before_anything_else(slug: str) -> None:
     """The fix under test: an explicit CHECKPOINT on the freshly opened file,
-    before any other checkpoint can happen.
+    before any other checkpoint can happen - through the daemon's own
+    `replay_wal_in_child`, which also retries a replay that crashes duckdb
+    (the segfault this test used to die of on CI)."""
+    from memory_mcp.db.connection import replay_wal_in_child
 
-    A child, with the probe's own preamble: the file's catalog carries HNSW
-    indexes, and CHECKPOINTing a replayed WAL against them has segfaulted the
-    runner process when the extension was not loaded first."""
-    result = subprocess.run(
-        [sys.executable, "-I", "-c", _CHECKPOINT, str(_db_path(slug))],
-        capture_output=True, text=True, timeout=120,
-    )
-    _xfail_on_native_crash(result, "checkpoint-first reopen")
-    assert result.returncode == 0 and "ok" in result.stdout, (
-        f"the checkpoint-first reopen did not come back clean "
-        f"(returncode {result.returncode}): "
-        f"{(result.stderr or result.stdout).strip()[-2000:]}"
-    )
+    outcome = replay_wal_in_child(_db_path(slug))
+    assert outcome in ("none", "replayed"), outcome
 
 
 @pytest.fixture(autouse=True)

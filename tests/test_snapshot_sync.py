@@ -672,3 +672,119 @@ class TestSchemaVersionRefusal:
 
         assert container.memory_repo.get_by_id(slug, "r1") is None
         assert "newer memory-mcp" in capsys.readouterr().out
+
+
+def _write_portable(repo, rows):
+    """An old-style `<repo>/.memory-mcp.duckdb`: a full project database."""
+    import duckdb
+
+    from memory_mcp.constants import PORTABLE_DB_NAME
+    from memory_mcp.db.schema import create_schema
+
+    path = repo / PORTABLE_DB_NAME
+    conn = duckdb.connect(str(path))
+    try:
+        create_schema(conn)
+        for mid, category, title, status in rows:
+            conn.execute(
+                "INSERT INTO memories (id, category, title, content, status) "
+                "VALUES (?, ?, ?, ?, ?)",
+                [mid, category, title, f"{title} body", status],
+            )
+    finally:
+        conn.close()
+    return path
+
+
+class TestLegacyPortableCarryOver:
+    """A project that moved to `.agent-memory/` started with an empty store, so
+    its earlier memories lived only in the old `.memory-mcp.duckdb`."""
+
+    def test_import_carries_active_old_memories_into_the_project(
+        self, container, fake_daemon, tmp_path,
+    ):
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        slug = _project(container, "carry", repo)
+        _store(container, slug, "decision", "New", "made after the move")
+        sync_cli._export(str(repo))
+        _write_portable(repo, [
+            ("old-rule", "mandatory_rules", "Old rule", "active"),
+            ("old-dec", "decision", "Old decision", "active"),
+            ("gone", "decision", "Archived", "archived"),
+        ])
+
+        sync_cli._import(str(repo))
+
+        assert container.memory_repo.get_by_id(slug, "old-rule") is not None
+        assert container.memory_repo.get_by_id(slug, "old-dec") is not None
+        assert container.memory_repo.get_by_id(slug, "gone") is None
+        assert container.rules_service.get_rules(slug).total == 1
+
+        before = len(container.provenance_repo.all_for_project(slug))
+        sync_cli._import(str(repo))
+        assert len(container.provenance_repo.all_for_project(slug)) == before
+
+    def test_a_memory_deleted_since_is_not_brought_back(
+        self, container, fake_daemon, tmp_path,
+    ):
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        slug = _project(container, "carrydel", repo)
+        sync_cli._export(str(repo))
+        _write_portable(repo, [("old-dec", "decision", "Old decision", "active")])
+        sync_cli._import(str(repo))
+        container.memory_service.delete(slug, "old-dec", hard=True)
+
+        sync_cli._import(str(repo))
+
+        assert container.memory_repo.get_by_id(slug, "old-dec") is None
+
+
+class TestMemorySyncOnSnapshotProjects:
+    def test_it_does_not_repoint_a_snapshot_project(self, container, tmp_path):
+        from memory_mcp.constants import PORTABLE_DB_NAME
+
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        slug = _project(container, "nosync", repo)
+        _write_portable(repo, [("x", "decision", "Old", "active")])
+        central = container.project_repo.get(slug).db_path
+
+        result = container.portable_service.sync(str(repo))
+
+        assert result["action"] == "uses_agent_memory"
+        assert "memory-mcp sync import" in result["message"]
+        db_path = container.project_repo.get(slug).db_path
+        assert db_path == central
+        assert not db_path.endswith(PORTABLE_DB_NAME)
+
+    def test_a_manifest_alone_is_enough(self, container, tmp_path):
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        (repo / SNAPSHOT_DIRNAME).mkdir()
+        (repo / SNAPSHOT_DIRNAME / MANIFEST_NAME).write_text("{}")
+        _write_portable(repo, [("x", "decision", "Old", "active")])
+
+        result = container.portable_service.sync(str(repo))
+
+        assert result["action"] == "uses_agent_memory"
+
+    @pytest.mark.parametrize("heal", ["memory_sync", "claim"])
+    def test_an_earlier_repoint_is_undone(self, container, tmp_path, heal):
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        slug = _project(container, f"heal-{heal}".replace("_", "-"), repo)
+        central = container.project_repo.get(slug).db_path
+        portable = _write_portable(repo, [("x", "decision", "Old", "active")])
+        # What the old memory_sync did.
+        container.project_repo.update_db_path(slug, str(portable))
+
+        if heal == "memory_sync":
+            container.portable_service.sync(str(repo))
+        else:
+            container.project_service.claim_folder(
+                str(repo), project_uid=f"uid-{slug}",
+            )
+
+        assert container.project_repo.get(slug).db_path == central

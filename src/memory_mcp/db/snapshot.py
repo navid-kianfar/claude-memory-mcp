@@ -534,6 +534,55 @@ def read_snapshot(path: Path | str) -> dict:
     }
 
 
+def read_legacy_portable(path: Path | str) -> dict[str, list[dict]]:
+    """Active memories of an old-style `<folder>/.memory-mcp.duckdb`.
+
+    That file was a full project database committed to the repo, from before
+    `.agent-memory/`. A project that moved to the snapshot started with an
+    empty store, so its earlier memories and rules only live here. Read-only,
+    and tolerant of an older schema: a column the file lacks reads as NULL.
+    Returns {} when the file cannot be read - this is a best-effort carry-over,
+    never a reason to fail an import.
+    """
+    path = Path(path)
+    if not path.is_file() or path.stat().st_size == 0:
+        return {}
+    conn = duckdb.connect()
+    try:
+        try:
+            conn.execute(f"ATTACH '{_sql_path(path)}' AS p (READ_ONLY)")
+            have = {
+                r[0] for r in conn.execute(
+                    "SELECT column_name FROM information_schema.columns "
+                    "WHERE table_catalog = 'p' AND table_name = 'memories'"
+                ).fetchall()
+            }
+        except duckdb.Error:
+            return {}
+        if not {"id", "category", "title", "content"} <= have:
+            return {}
+        select = ",".join(c if c in have else f"NULL AS {c}" for c in _MEMORY_COLUMNS)
+        where = ["COALESCE(status, 'active') = 'active'"] if "status" in have else []
+        if "pending" in have:
+            where.append("NOT COALESCE(pending, FALSE)")
+        sql = f"SELECT {select} FROM p.memories"
+        if where:
+            sql += " WHERE " + " AND ".join(where)
+        try:
+            rows = conn.execute(sql + " ORDER BY id").fetchall()
+        except duckdb.Error:
+            return {}
+    finally:
+        conn.close()
+
+    categories: dict[str, list[dict]] = {}
+    for row in rows:
+        mem = _memory_dict(row)
+        mem["status"] = mem.get("status") or "active"
+        categories.setdefault(mem["category"], []).append(mem)
+    return categories
+
+
 def _read_meta(conn: duckdb.DuckDBPyConnection, alias: str) -> dict:
     try:
         rows = conn.execute(f"SELECT key, value FROM {alias}.snapshot_meta").fetchall()

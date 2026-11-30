@@ -46,6 +46,7 @@ from memory_mcp.constants import (
     LEGACY_SNAPSHOT_DIRNAME,
     MANIFEST_NAME,
     MERGE_DRIVER_NAME,
+    PORTABLE_DB_NAME,
     SNAPSHOT_DB_NAME,
     SNAPSHOT_DIRNAME,
     SNAPSHOT_SCHEMA_VERSION,
@@ -55,6 +56,7 @@ from memory_mcp import merge_review
 from memory_mcp.db.snapshot import (
     SnapshotError,
     SnapshotVersionError,
+    read_legacy_portable,
     read_snapshot,
     snapshot_db_path,
     snapshot_lock,
@@ -556,6 +558,20 @@ def _import_snapshot(slug: str, snap: Path) -> None:
     else:
         categories, parse_failed = _read_legacy_json(snap)
 
+    # An old-style `.memory-mcp.duckdb` at the repo root holds whatever the
+    # project knew before it moved to `.agent-memory/` - the move started an
+    # empty store and never read it. Fold in the ids nobody has seen; the
+    # daemon skips any it already holds or has a tombstone for.
+    portable = read_legacy_portable(snap.parent / PORTABLE_DB_NAME)
+    carried = 0
+    if portable:
+        before = len(_ids(categories))
+        categories = _merge_legacy_into(
+            categories, portable,
+            {t["memory_id"] for t in tombstones if t.get("memory_id")},
+        )
+        carried = len(_ids(categories)) - before
+
     # Only what is POSTED is held back. The JSON migration below still writes
     # every row it read, so its verify-before-delete check sees them all.
     to_apply, tombs_to_apply, held = _hold_back_reviewed(slug, categories, tombstones)
@@ -585,6 +601,11 @@ def _import_snapshot(slug: str, snap: Path) -> None:
         print(
             f"[Memory MCP] Imported project memory from {SNAPSHOT_DIRNAME}/ "
             f"({added} new, {updated} updated, {removed} removed by tombstone)."
+        )
+    if carried and added:
+        print(
+            f"[Memory MCP] Carried memories over from the old {PORTABLE_DB_NAME}. "
+            f"Once the next snapshot is committed, that file can be removed from git."
         )
 
     # Only now, with the daemon holding the rows, is the JSON safe to retire -

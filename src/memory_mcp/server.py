@@ -2559,7 +2559,13 @@ def memory_make_portable(
 
 @mcp.tool()
 def memory_sync(project_path: str, slug: str | None = None) -> dict:
-    """Sync a portable DB after git pull."""
+    """LEGACY: attach an old-style `.memory-mcp.duckdb` at a folder's root.
+
+    NOT the memory sync. A project with `.agent-memory/` syncs on its own: the
+    SessionStart hook imports the snapshot. After a git pull mid-session, run
+    `memory-mcp sync import` in the project folder (a shell command) instead
+    of calling this. On such a folder this tool changes nothing.
+    """
     def _run():
         return container.portable_service.sync(project_path, slug)
     return _safe(_run)

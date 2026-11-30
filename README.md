@@ -703,7 +703,7 @@ All 74 tools:
 | Task claims (multi-session) | `memory_task_claim_next`, `memory_task_release` |
 | Planning | `memory_task_plan` |
 | Sessions | `memory_session_start` (pass `cwd=` — the project is read from that folder's committed `.agent-memory/manifest.json`, never from the user), `memory_session_end` |
-| Portability | `memory_attach_project`, `memory_make_portable`, `memory_sync` |
+| Portability (legacy) | `memory_attach_project`, `memory_make_portable`, `memory_sync` — for old-style `.memory-mcp.duckdb` folders only. A project with `.agent-memory/` syncs on its own at session start; after a mid-session `git pull`, run `memory-mcp sync import` in the folder. |
 | Import/Export | `memory_export`, `memory_import`, `memory_import_claude_md` |
 | Model | `memory_model_info`, `memory_set_model`, `memory_reembed` |
 | asoode bridge | `memory_asoode_status`, `memory_asoode_boards`, `memory_asoode_attach`, `memory_asoode_link`, `memory_asoode_import`, `memory_asoode_reconcile`, `memory_asoode_push`, `memory_asoode_links` |

@@ -335,6 +335,12 @@ class ProjectService:
             }
 
         if existing is not None:
+            # Undo the old memory_sync's re-point at a leftover
+            # `.memory-mcp.duckdb`, so a project with a committed uid always
+            # serves its own store.
+            from memory_mcp.services.portable_service import restore_central_db
+
+            restore_central_db(self._repo, existing)
             bound = (
                 Path(existing.project_path).resolve()
                 if existing.project_path else None

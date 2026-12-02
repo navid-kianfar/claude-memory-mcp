@@ -13,6 +13,7 @@ shows to the user as it is, beside the structured payload.
 from __future__ import annotations
 
 import argparse
+import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -301,13 +302,51 @@ def _asoode_note(context: RedateContext, tasks: dict | None) -> str | None:
     return ASOODE_NOTE
 
 
+# redate's messages name its command-line flags. Through the tool those are
+# parameters, so the message is translated to what the caller can actually pass.
+# Only redate's own flags: git's (--force-with-lease, --unshallow, --mirror) stay.
+_FLAG_TO_PARAM = {
+    "--allow-dirty": "allow_dirty=true",
+    "--any-hours": "any_hours=true",
+    "--keep-committer": "keep_committer=true",
+    "--dry-run": "dry_run=true",
+    "--min-gap": "min_gap",
+    "--workdays": "workdays",
+    "--hours": "hours",
+    "--days": "days",
+    "--start": "start",
+    "--end": "end",
+    "--from": "from_value",
+    "--to": "to_value",
+    "--range": "range_spec",
+    "--last": "last",
+    "--skip": "skip",
+    "--tz": "tz",
+    "--ref": "ref",
+    "--all": "all_branches=true",
+    "--force": "force=true",
+}
+_FLAG_PATTERN = re.compile(
+    r"(?<![\w-])("
+    + "|".join(re.escape(flag) for flag in sorted(_FLAG_TO_PARAM, key=len, reverse=True))
+    + r")(?![\w-])"
+)
+_COMMAND_PATTERN = re.compile(r"`?redate (plan|apply|undo|verify|forget)`?")
+
+
+def tool_wording(message: str) -> str:
+    """Rewrite redate's CLI vocabulary into memory_redate's parameters."""
+    message = _COMMAND_PATTERN.sub(lambda m: f"`action='{m.group(1)}'`", message)
+    return _FLAG_PATTERN.sub(lambda m: f"`{_FLAG_TO_PARAM[m.group(1)]}`", message)
+
+
 def _failure(status: str, kind: str, message: str) -> dict:
-    return {
-        "status": status,
-        "error": message,
-        "type": kind,
-        "rendered": f"**{status}:** {_cell(message)}",
-    }
+    message = tool_wording(message)
+    lines = [line.strip() for line in message.splitlines() if line.strip()]
+    rendered = f"**{status}:** {lines[0] if lines else ''}"
+    if len(lines) > 1:
+        rendered += "\n\n" + "\n".join(f"- {line.lstrip('- ')}" for line in lines[1:])
+    return {"status": status, "error": message, "type": kind, "rendered": rendered + "\n"}
 
 
 # --------------------------------------------------------------------------
@@ -332,7 +371,7 @@ def render_rewrite(payload: dict, quiet: bool, *, nothing_to_do: bool = False) -
         lines.append(next_line)
     if quiet:
         lines.extend(_task_counts_line(payload.get("tasks")))
-    lines.extend(f"- warning: {_cell(warning)}" for warning in payload.get("warnings") or ())
+    lines.extend(f"- warning: {_cell(tool_wording(warning))}" for warning in payload.get("warnings") or ())
     if payload.get("asoode_note"):
         lines.append(f"**asoode:** {payload['asoode_note']}")
     return "\n".join(lines).rstrip() + "\n"

@@ -412,3 +412,18 @@ class TestRendering:
 
     def test_the_answer_is_json_serialisable(self, history, repo):
         json.dumps(_redate("plan", repo))
+
+
+def test_refusal_names_tool_parameters_not_cli_flags():
+    from memory_mcp.services.redate_service import _failure, tool_wording
+
+    text = tool_wording(
+        "pass --allow-dirty or --force; git push --force-with-lease; run `redate undo`"
+    )
+    assert "`allow_dirty=true`" in text
+    assert "`force=true`" in text
+    assert "--force-with-lease" in text  # git's flag is left alone
+    assert "`action='undo'`" in text
+
+    rendered = _failure("refused", "SafetyError", "refused:\n  refs/a\n  refs/b")["rendered"]
+    assert "- refs/a\n- refs/b" in rendered

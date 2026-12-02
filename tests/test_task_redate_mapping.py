@@ -51,14 +51,14 @@ def test_an_anchor_maps_exactly_to_its_new_date(segments, anchors):
 def test_the_mapping_never_runs_backwards(segments):
     rng = Random(7)
     olds = sorted(rng.uniform(_epoch(2021, 3, 1), _epoch(2021, 3, 8)) for _ in range(12))
+    line_length = business_position(segments, WINDOW.end.timestamp())
     news = sorted(
-        business_instant(segments, rng.uniform(0, business_position(segments, WINDOW.end.timestamp()) - 1))
-        for _ in range(12)
+        business_instant(segments, rng.uniform(0, line_length - 1)) for _ in range(12)
     )
-    mapping = TimeMapping([Anchor(o, n) for o, n in zip(olds, news)], segments)
+    mapping = TimeMapping([Anchor(o, n) for o, n in zip(olds, news, strict=True)], segments)
     samples = sorted(rng.uniform(_epoch(2021, 2, 20), _epoch(2021, 3, 20)) for _ in range(2000))
     mapped = [mapping.map(sample) for sample in samples]
-    assert all(later >= earlier for earlier, later in zip(mapped, mapped[1:]))
+    assert all(later >= earlier for earlier, later in zip(mapped, mapped[1:], strict=False))
 
 
 def test_a_time_between_anchors_lands_in_working_hours(segments, anchors):

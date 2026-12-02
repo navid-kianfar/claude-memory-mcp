@@ -257,6 +257,23 @@ class TestApply:
         assert answer["asoode_note"] == redate_service.ASOODE_NOTE
         assert "**asoode:**" in answer["rendered"]
 
+    def test_a_failed_task_write_is_reported_beside_the_applied_commits(
+        self, history, repo, monkeypatch,
+    ):
+        from memory_mcp.repositories.task_date_repository import TaskDateRepository
+
+        def broken(self, project, image):
+            raise RuntimeError("disk full")
+
+        monkeypatch.setattr(TaskDateRepository, "write_image", broken)
+        before = _dates(SLUG)
+        answer = _redate("apply", repo)
+        assert answer["applied"] is True
+        assert "disk full" in answer["tasks"]["error"]
+        assert "action='undo'" in answer["rendered"]
+        assert _dates(SLUG) == before
+        assert not list(repo.journal_directory().glob("tasks-*.json"))
+
     def test_include_tasks_false_moves_commits_only(self, history, repo):
         before = _dates(SLUG)
         answer = _redate("apply", repo, include_tasks=False)

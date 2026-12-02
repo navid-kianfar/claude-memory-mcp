@@ -413,8 +413,8 @@ def _summary_line(payload: dict, applied: bool, nothing_to_do: bool) -> str:
     counts = _counts(payload)
     if applied:
         if payload.get("issues"):
-            return (f"**the branch was moved but the result did not verify.** Run "
-                    f"action='undo' to restore the original tip before doing anything else.")
+            return ("**the branch was moved but the result did not verify.** Run "
+                    "action='undo' to restore the original tip before doing anything else.")
         return (f"**applied:** {counts} on {payload.get('branch')}, rewritten and verified "
                 "(trees, messages, headers, identities, parents and dates).")
     window = payload.get("window") or {}

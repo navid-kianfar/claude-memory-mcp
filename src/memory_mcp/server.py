@@ -2640,6 +2640,140 @@ def memory_reembed(project: str | None = None) -> dict:
     return _safe(_run)
 
 
+# ---------- Redate ----------
+
+
+@mcp.tool()
+def memory_redate(
+    action: str,
+    project: str | None = None,
+    repo: str | None = None,
+    include_tasks: bool = True,
+    ref: str = "HEAD",
+    days: int = 7,
+    start: str | None = None,
+    end: str | None = None,
+    from_value: str | None = None,
+    to_value: str | None = None,
+    range_spec: str | None = None,
+    last: int | None = None,
+    skip: int | None = None,
+    mode: str = "even",
+    workdays: str = "mon,tue,wed,thu,fri",
+    hours: str = "09:30-18:30",
+    any_hours: bool = False,
+    min_gap: str = "4m",
+    jitter: str = "7m",
+    seed: int = 0,
+    tz: str | None = None,
+    keep_committer: bool = False,
+    force: bool = False,
+    allow_dirty: bool = False,
+    all_branches: bool = False,
+    dry_run: bool = False,
+    quiet: bool = False,
+) -> dict:
+    """Re-date a project's unpushed commits AND the tasks created while they
+    were written, by one consistent date shift.
+
+    SHOW `rendered` TO THE USER AS IT IS. It is markdown: the selection, a table
+    of re-dated commits, a table of re-created-unchanged commits, a table of
+    the shifted tasks, then the plan/applied/next lines and any warnings. The
+    rest of the answer is the same data for programs.
+
+    ALWAYS run action='plan' first and show it; run 'apply' only with the SAME
+    options once the user agrees. redate never pushes - after apply, the user
+    runs the `next_command` it prints.
+
+    action:
+      plan    - what would change. Writes NOTHING: no git object, ref or
+                journal, no task row.
+      apply   - rewrite the commit dates (trees, messages and identities stay
+                byte-identical), verify every commit, then move the tasks
+                created between the oldest and newest re-dated commit -
+                created/updated/done/claimed/archived times, comments,
+                attachments and time entries (durations kept; running clocks
+                left alone; planning dates never touched).
+      undo    - restore the branch tip of the newest apply, and the task dates
+                it changed (a task row edited since is left alone and listed).
+      verify  - re-check the newest recorded rewrite from its journal.
+      forget  - after the push: delete the backup refs, journals and task undo
+                records. Undo stops working. Refuses while a backup is the only
+                copy of unpushed history unless force=true; all_branches sweeps
+                every branch whose rewrite is pushed; dry_run only reports.
+
+    repo: the git working tree; defaults to the project's registered folder.
+    Pass it for a linked worktree or when the project has no folder.
+    include_tasks=false re-dates (or undoes) the commits only.
+
+    The commit options are redate's own: days/start/end set the window (ISO
+    dates; end defaults to a minute ago), from_value/to_value/range_spec
+    ('A..B')/last/skip pick the commits, mode is 'even' or 'proportional',
+    workdays/hours the business calendar (any_hours drops it), min_gap/jitter
+    are durations like '4m', seed makes jitter repeatable, tz is an IANA zone
+    (default: the machine's), keep_committer leaves committer dates alone,
+    force allows a bound on an already-pushed commit, allow_dirty skips the
+    clean-tree check, quiet leaves the per-row tables out of `rendered`.
+
+    Task dates change in the local store only. On a project bound to asoode
+    the board keeps its own dates, and `asoode_note` says so. A refusal comes
+    back with status 'refused', a failure with status 'error', each with
+    redate's own message.
+    """
+    def _run():
+        from memory_mcp.db.registry import get_project_links
+        from memory_mcp.services.redate_service import (
+            RedateContext, RedateOptions, RedateService,
+        )
+
+        slug = _resolve(project)
+        if include_tasks and _remote(slug) is not None:
+            raise ValueError(
+                f"project {slug!r} is served from a remote server, so its tasks are not "
+                "in a local store this tool can re-date. Pass include_tasks=false to "
+                "re-date the commits only."
+            )
+        context = RedateContext(
+            slug=slug,
+            repo=_redate_repo(slug, repo),
+            include_tasks=include_tasks,
+            asoode_bound=bool(get_project_links(slug)),
+        )
+        options = RedateOptions(
+            ref=ref, days=days, start=start, end=end, from_value=from_value,
+            to_value=to_value, range_spec=range_spec, last=last, skip=skip,
+            mode=mode, workdays=workdays, hours=hours, any_hours=any_hours,
+            min_gap=min_gap, jitter=jitter, seed=seed, tz=tz,
+            keep_committer=keep_committer, force=force, allow_dirty=allow_dirty,
+            all_branches=all_branches, dry_run=dry_run, quiet=quiet,
+        )
+        return RedateService().run(action, context, options)
+    return _safe(_run)
+
+
+def _redate_repo(slug: str, repo: str | None) -> str:
+    """The git folder to re-date: the explicit one, else the project's own.
+
+    Never the process cwd - this runs inside the daemon, whose cwd is not any
+    project's.
+    """
+    import os
+
+    if repo and repo.strip():
+        candidate = repo.strip()
+        if not os.path.isabs(candidate):
+            raise ValueError(f"repo must be an absolute path; got {candidate!r}")
+        return candidate
+    info = container.project_repo.get(slug)
+    folder = info.project_path if info else None
+    if not folder:
+        raise ValueError(
+            f"project {slug!r} has no registered folder; pass repo=<absolute path of "
+            "the git working tree>"
+        )
+    return folder
+
+
 # ---------- Updates ----------
 
 

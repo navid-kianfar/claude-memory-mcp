@@ -14,8 +14,10 @@ docstring, so a later sync is a plain diff against that commit:
 * ``cli`` - upstream's argparse front end, kept so ``python -m
   memory_mcp.redate`` behaves exactly like the ``redate`` command and the
   upstream CLI tests still prove that. It uses ``os.getcwd()`` as the repo, so
-  nothing inside the daemon may call ``cli.main``; ``memory_mcp.tools.redate``
-  calls the engine with the project's folder instead.
+  nothing inside the daemon may call ``cli.main``. The MCP tool goes through
+  ``memory_mcp.services.redate_service``, which calls the engine with the
+  project's folder and reuses ``cli._request_from_args`` and ``cli._payload``
+  so its parsing and its JSON stay identical to the command's.
 
 No console script is registered for it.
 """

@@ -460,6 +460,29 @@ PDF pages) are never taken. Nothing is attached without asking: the session is
 told which task is in progress and asks you, and on a yes calls
 `memory_task_attach(task_id, pending_id=...)`.
 
+## Re-date commits and their tasks together
+
+`memory_redate` brings the standalone `redate` tool into the server. It rewrites only the
+dates of a project's unpushed commits, spreading them over a business-hours window (Monday to
+Friday, 09:30-18:30 by default). The project's local tasks created during the same period move with
+them: their created, updated, done, claimed and archived times, their comments, their attachments
+and their time entries all go through the same old-to-new date mapping, so the board and the
+history tell the same story.
+
+```
+memory_redate(action="plan", project="my-app", days=7)    # tables of what would change; writes nothing
+memory_redate(action="apply", project="my-app", days=7)   # rewrite, then re-check every commit
+memory_redate(action="undo", project="my-app")            # restore the branch and the task dates
+```
+
+- Every answer carries a `rendered` field: markdown tables of the re-dated commits and the moved
+  tasks, ready to show as it is.
+- Task times are placed between their neighbouring commits on the working-hours line, so they also
+  land in working hours. Time entries keep their length, so tracked minutes do not change.
+- Planning dates (due, begin, end) are left alone, and so is a clock that is still running.
+- The change is local. A board on asoode keeps its original dates, and the result says so.
+- redate never pushes. `forget` removes the backups and journals once the rewrite is on the remote.
+
 ## Mirror the list to a real board (asoode)
 
 Mirror a project's task list onto an [asoode](https://app.asoode.com) board so
@@ -688,7 +711,7 @@ A React single-page app served by the daemon at `/`:
 
 ## MCP tools
 
-All 74 tools:
+The tools, by area:
 
 | Area | Tools |
 |------|-------|
@@ -708,6 +731,7 @@ All 74 tools:
 | Model | `memory_model_info`, `memory_set_model`, `memory_reembed` |
 | asoode bridge | `memory_asoode_status`, `memory_asoode_boards`, `memory_asoode_attach`, `memory_asoode_link`, `memory_asoode_import`, `memory_asoode_reconcile`, `memory_asoode_push`, `memory_asoode_links` |
 | Attachments | `memory_task_attach`, `memory_task_attachments`, `memory_task_detach` |
+| Re-dating | `memory_redate` (`plan`, `apply`, `undo`, `verify`, `forget`) |
 | Misc | `memory_provenance`, `memory_version`, `memory_check_update` |
 
 ## Command line

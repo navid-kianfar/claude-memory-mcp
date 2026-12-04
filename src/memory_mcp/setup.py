@@ -5,7 +5,8 @@ Sets up the shared HTTP daemon model:
   2. DuckDB VSS extension
   3. Embedding model download
   4. Runtime install (a self-contained venv + UI under the data dir)
-  5. launchd agent so the daemon runs and restarts automatically
+  5. launchd agent so the daemon runs and restarts automatically (on Linux: an
+     existing systemd user unit is restarted onto the new build)
   6. /etc/hosts entry for the daemon hostname (prints a sudo command)
   7. Per-harness wiring, via the adapters in memory_mcp.harnesses:
      MCP config, hooks, agent definitions, client-quirk retirement
@@ -23,10 +24,13 @@ folder like ~/Desktop, ~/Documents, or ~/Downloads.
 
 import argparse
 import hashlib
+import json
 import plistlib
 import shutil
 import subprocess
 import sys
+import time
+import urllib.request
 from pathlib import Path
 
 from memory_mcp.config import settings
@@ -68,6 +72,8 @@ from memory_mcp.harnesses.claude import (  # noqa: F401
 from memory_mcp.harnesses.claude import ClaudeHarness  # noqa: F401
 
 LAUNCHD_LABEL = "com.claude-memory-mcp.daemon"
+SYSTEMD_UNIT = "memory-mcp.service"
+DAEMON_START_TIMEOUT = 60.0
 
 
 def runtime_dir() -> Path:
@@ -183,10 +189,69 @@ def launchd_plist_path() -> Path:
     return Path.home() / "Library" / "LaunchAgents" / f"{LAUNCHD_LABEL}.plist"
 
 
+class DaemonRestartError(RuntimeError):
+    """The new build is installed, but the daemon is not serving it."""
+
+
+def _daemon_version() -> str | None:
+    """The version the running daemon reports, or None when nothing answers."""
+    url = f"http://127.0.0.1:{settings.daemon_port}/api/health"
+    try:
+        with urllib.request.urlopen(url, timeout=2) as response:
+            return json.load(response).get("version")
+    except (OSError, ValueError):
+        return None
+
+
+def restart_systemd_unit() -> bool:
+    """Restart the systemd user unit that runs this runtime, if there is one.
+
+    False when there is none. A unit that runs some other install is not ours to
+    restart. Raises DaemonRestartError unless the daemon comes back on this
+    version: an old process left serving looks exactly like a working install.
+    """
+    if shutil.which("systemctl") is None:
+        return False
+    unit = subprocess.run(
+        ["systemctl", "--user", "show", "-p", "ExecStart", "--value", SYSTEMD_UNIT],
+        capture_output=True, text=True, check=False,
+    )
+    if unit.returncode != 0 or str(runtime_dir() / "bin" / "memory-mcp") not in unit.stdout:
+        return False
+
+    from memory_mcp import __version__
+
+    result = subprocess.run(
+        ["systemctl", "--user", "restart", SYSTEMD_UNIT],
+        capture_output=True, text=True, check=False,
+    )
+    problem = result.stderr.strip() or "systemctl restart failed"
+    if result.returncode == 0:
+        deadline = time.monotonic() + DAEMON_START_TIMEOUT
+        while True:
+            version = _daemon_version()
+            if version == __version__:
+                print(f"    {SYSTEMD_UNIT} restarted, daemon is on {version}")
+                return True
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(0.5)
+        problem = f"expected version {__version__}, /api/health reports {version or 'nothing'}"
+
+    # Otherwise the next update sees a current install and never retries.
+    _record_install_tree("")
+    raise DaemonRestartError(
+        f"the daemon is not running the new build: {problem}. "
+        f"See `journalctl --user -u {SYSTEMD_UNIT}`."
+    )
+
+
 def setup_launchd() -> None:
-    """Write and (re)load the launchd agent that runs the daemon."""
+    """(Re)start the daemon: the launchd agent, or on Linux the systemd user unit."""
     if sys.platform != "darwin":
-        print("    Not macOS - skipping launchd. Run `memory-mcp serve` manually.")
+        if not restart_systemd_unit():
+            print(f"    No systemd user unit {SYSTEMD_UNIT} for this install. "
+                  "Run (or restart) `memory-mcp serve` manually.")
         return
 
     program = str(runtime_dir() / "bin" / "memory-mcp")
@@ -448,12 +513,18 @@ def run_update() -> None:
         return
     print("Updating the local installation...")
     setup_runtime()
-    setup_launchd()
+    daemon_error: DaemonRestartError | None = None
+    try:
+        setup_launchd()
+    except DaemonRestartError as e:
+        daemon_error = e  # the remaining steps do not need the daemon
     try:
         setup_merge_driver()
     except Exception as e:  # noqa: BLE001 - no git, or a locked config
         print(f"    Warning: merge driver not registered: {e}")
     run_harness_steps()
+    if daemon_error:
+        sys.exit(f"ERROR: {daemon_error}")
     print("Local installation updated.")
 
 
@@ -481,14 +552,18 @@ def main() -> None:
         ("Installing DuckDB VSS extension", setup_vss),
         ("Downloading embedding model (~80MB first run)", setup_embedding_model),
         ("Installing the daemon runtime (this can take a minute)", setup_runtime),
-        ("Installing launchd daemon agent", setup_launchd),
+        ("Starting the daemon service", setup_launchd),
         ("Checking /etc/hosts entry", setup_hosts),
     ]
     total = len(steps) + 2
+    daemon_error: DaemonRestartError | None = None
     for i, (msg, fn) in enumerate(steps, 1):
         print_step(i, total, msg + "...")
         try:
             fn()
+        except DaemonRestartError as e:
+            daemon_error = e
+            print(f"    ERROR: {e}")
         except Exception as e:  # noqa: BLE001
             print(f"    Warning: {e}")
         print()
@@ -507,12 +582,15 @@ def main() -> None:
         print(f"    Warning: {e}")
     print()
 
+    if daemon_error:
+        sys.exit(f"Setup finished, but {daemon_error}")
+
     port = settings.daemon_port
     host = settings.daemon_hostname
     print("=" * 60)
     print("  Setup complete.")
     print()
-    print(f"  Daemon     : http://127.0.0.1:{port}  (auto-starts via launchd)")
+    print(f"  Daemon     : http://127.0.0.1:{port}")
     print(f"  Management UI : http://{host}:{port}/   (after the /etc/hosts step)")
     print(f"  MCP endpoint  : http://127.0.0.1:{port}/mcp")
     print()

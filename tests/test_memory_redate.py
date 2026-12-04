@@ -427,3 +427,16 @@ def test_refusal_names_tool_parameters_not_cli_flags():
 
     rendered = _failure("refused", "SafetyError", "refused:\n  refs/a\n  refs/b")["rendered"]
     assert "- refs/a\n- refs/b" in rendered
+
+
+def test_a_run_leaves_no_memory_or_task_behind(history, repo, project):
+    tables = ("memories", "tasks", "task_comments", "sessions", "provenance")
+
+    def counts():
+        with connect(project) as conn:
+            return {t: conn.execute(f"SELECT count(*) FROM {t}").fetchone()[0] for t in tables}
+
+    before = counts()
+    for action in ("plan", "apply", "verify", "undo"):
+        assert _redate(action, repo)["status"] == "ok"
+    assert counts() == before

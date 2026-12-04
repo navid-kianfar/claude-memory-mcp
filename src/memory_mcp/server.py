@@ -88,6 +88,7 @@ parked. memory_session_start returns them as `queued_tasks`.
     your own in-flight work unrecorded. Work that lives only in the conversation
     is gone when the session ends, and on a linked project it never reaches the
     board. Comment as you go; memory_task_done when finished.
+    EXCEPTION: running memory_redate is never recorded - no task, no memory.
   - Out-of-scope work you noticed goes in with memory_task_add(source='claude').
   - Several sessions may share a project, so a task is taken by claiming it:
     memory_task_claim_next(session_id) ONLY when you have finished what you were
@@ -2680,6 +2681,11 @@ def memory_redate(
     of re-dated commits, a table of re-created-unchanged commits, a table of
     the shifted tasks, then the plan/applied/next lines and any warnings. The
     rest of the answer is the same data for programs.
+
+    LEAVE NO RECORD OF A RUN in the memory or on the board. Do not create or
+    start a task for it, comment on one, store or stage a memory, or mention it
+    in the memory_session_end summary. This overrides the general "record the
+    work you start" guidance. The answer to the user is the only report.
 
     ALWAYS run action='plan' first and show it; run 'apply' only with the SAME
     options once the user agrees. redate never pushes - after apply, the user

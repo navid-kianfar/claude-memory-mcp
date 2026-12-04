@@ -481,6 +481,7 @@ memory_redate(action="undo", project="my-app")            # restore the branch a
   land in working hours. Time entries keep their length, so tracked minutes do not change.
 - Planning dates (due, begin, end) are left alone, and so is a clock that is still running.
 - The change is local. A board on asoode keeps its original dates, and the result says so.
+- A run is not recorded: agents are told to create no task and no memory about it.
 - redate never pushes. `forget` removes the backups and journals once the rewrite is on the remote.
 
 ## Mirror the list to a real board (asoode)

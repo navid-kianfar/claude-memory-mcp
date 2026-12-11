@@ -1337,7 +1337,7 @@ wheels = [
 
 [[package]]
 name = "memory-mcp"
-version = "0.26.3"
+version = "0.26.4"
 source = { editable = "." }
 dependencies = [
     { name = "duckdb" },

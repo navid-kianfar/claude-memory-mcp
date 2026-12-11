@@ -90,3 +90,9 @@ def normalize_harness(value: str | None) -> str:
     """The harness name the guidance is worded for; Claude when unknown."""
     name = (value or "").strip().lower()
     return name if name in KNOWN_HARNESSES else HARNESS_CLAUDE
+
+# Service names the installer registers the daemon under. Error messages that
+# tell a user how to stop the daemon read them from here, so the command they
+# print always names the service setup actually installed.
+LAUNCHD_LABEL = "com.claude-memory-mcp.daemon"
+SYSTEMD_UNIT = "memory-mcp.service"

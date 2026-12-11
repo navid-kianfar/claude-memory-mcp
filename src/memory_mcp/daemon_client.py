@@ -20,10 +20,12 @@ follows for the same reason.
 """
 
 import json
+import sys
 import urllib.error
 import urllib.request
 
 from memory_mcp.config import settings
+from memory_mcp.constants import LAUNCHD_LABEL, SYSTEMD_UNIT
 
 
 class DaemonUnavailable(RuntimeError):
@@ -100,9 +102,18 @@ LOCK_HINT = (
     "writer per file).\n"
     "  - the daemon can do this for you: it is what the MCP tools and the UI at "
     "http://127.0.0.1:{port} use\n"
-    "  - or stop it first:  launchctl unload ~/Library/LaunchAgents/"
-    "com.memory-mcp.daemon.plist"
+    "  - or stop it first:  {stop}"
 )
+
+
+def stop_command(platform: str | None = None) -> str:
+    """The command that stops the daemon service on this platform."""
+    platform = platform or sys.platform
+    if platform == "darwin":
+        return f"launchctl unload ~/Library/LaunchAgents/{LAUNCHD_LABEL}.plist"
+    if platform.startswith("linux"):
+        return f"systemctl --user stop {SYSTEMD_UNIT}"
+    return "stop the memory-mcp daemon process"
 
 
 def lock_message(err: Exception) -> str | None:
@@ -110,4 +121,4 @@ def lock_message(err: Exception) -> str | None:
     text = str(err)
     if "Conflicting lock" not in text and "Could not set lock" not in text:
         return None
-    return LOCK_HINT.format(port=settings.daemon_port)
+    return LOCK_HINT.format(port=settings.daemon_port, stop=stop_command())

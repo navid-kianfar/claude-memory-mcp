@@ -33,6 +33,9 @@ description and a `role`), not into a report nobody can act on.
   alone on its project or sub-project runs it before handing back. Several agents sharing one
   test scope run narrow and own-area tests only, and the lead runs the suite once after all of
   them hand back. Separate suites run separately. Never two full suites at once in one checkout.
+  **No suite for a text-only change**: docs, agent definitions, and prompt or message strings
+  inside code get the narrow test that pins the text, never the full suite - including the one
+  a release script runs by default.
 - **Plan parity, do not discover it.** A change to something shared — an API contract, a
   harness adapter, a setting several surfaces read — gets one sibling task per affected surface
   in the same plan ("parity: frontend", "parity: OpenCode adapter").

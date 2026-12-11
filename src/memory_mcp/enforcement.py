@@ -416,7 +416,10 @@ _DIVISION_OF_WORK = (
     "they all hand back, route each failure to the agent owning that file, and "
     "rerun once. Separate sub-projects with separate suites each run their own. "
     "Never two full suites at once in one checkout - each would test the "
-    "other's half-finished edits.",
+    "other's half-finished edits. NO SUITE FOR A TEXT-ONLY CHANGE: docs, agent "
+    "definitions, and prompt or message strings inside code get the narrow "
+    "test that pins the text - not the full suite, and not the one a release "
+    "script runs by default.",
     "  - SPEND AS IF IT IS MEASURED, BECAUSE IT IS: a real dispatch costs 115k-380k "
     "tokens (measured 2026-09-13), not a rounding error. Dispatch a genuine "
     "specialism or genuinely parallel implementation. Keep integration work whose "
@@ -1564,7 +1567,9 @@ _WRITING_STYLE_LINE = (
     "(\"Hello everyone\", not \"Hello friends\"), or none. A note meant for "
     "someone else is as short as it can be without losing context: give that "
     "reader what they need to act, not the whole codebase, and keep technical "
-    "detail away from non-technical readers."
+    "detail away from non-technical readers. Writing in another language, "
+    "keep technical terms in English as they are (\"background work\", not "
+    "a translation such as \"arkaplan isi\")."
 )
 
 #: Product-level, same reach (2026-12-11, set by the user): code comments

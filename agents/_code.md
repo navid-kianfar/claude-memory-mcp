@@ -20,6 +20,10 @@ suite ran every few minutes.
   own-area tests, and say which. No instruction in the brief? Ask yourself whether another
   agent could be editing the same code right now; if so, do not run it. Nothing the suite
   covers changed (docs, config, agent text)? Do not run it at all, and say so.
+- **The suite is for a change in behaviour, not a change of words.** Prose that lives inside a
+  code file - a prompt, an instruction, a help or error message string - counts as text: run
+  the narrow test that pins that text, if there is one, and skip the suite. The same goes for a
+  release script that runs the suite by default: skip it (`SKIP_TESTS=1` or its equivalent).
 
 ## Code standard — how code on this team is written
 

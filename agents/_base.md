@@ -124,6 +124,8 @@ You have no transcript; you have a brief. Before anything else:
   "Hello everyone", not "Hello friends", or skip the greeting. A note meant for someone else
   is as short as it can be without losing context: what that reader needs to act, not the
   whole codebase, and no technical detail for a non-technical reader.
+  When you write in another language, keep technical terms in English exactly as they are:
+  "background work" stays "background work", never a translation such as "arkaplan isi".
 - **Lean task text** (set by the user on 2026-12-11). Task descriptions and comments carry
   enough detail to be worked without the conversation, and nothing else: no filler, no
   restated title, no narration.

@@ -1564,7 +1564,9 @@ _WRITING_STYLE_LINE = (
     "(\"Hello everyone\", not \"Hello friends\"), or none. A note meant for "
     "someone else is as short as it can be without losing context: give that "
     "reader what they need to act, not the whole codebase, and keep technical "
-    "detail away from non-technical readers."
+    "detail away from non-technical readers. Writing in another language, "
+    "keep technical terms in English as they are (\"background work\", not "
+    "a translation such as \"arkaplan isi\")."
 )
 
 #: Product-level, same reach (2026-12-11, set by the user): code comments

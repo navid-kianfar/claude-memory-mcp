@@ -499,6 +499,7 @@ class TestTheWritingStyleLine:
 
         assert "Hello everyone" in _WRITING_STYLE_LINE
         assert "friends" in _WRITING_STYLE_LINE
+        assert "technical terms in English" in _WRITING_STYLE_LINE
         assert _WRITING_STYLE_LINE in format_rules_block("p-no-rules", [], [])
         rule = SimpleNamespace(title="t", content="c")
         assert _WRITING_STYLE_LINE in format_rules_block("p-rules", [rule], [])

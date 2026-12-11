@@ -424,7 +424,8 @@ _DIVISION_OF_WORK = (
     "two file reads would answer.",
     "  - ANSWER ADHD-STYLE BY DEFAULT, and brief agents to: clear, sufficient, as "
     "short as possible without losing context - never drop a finding or a risk to "
-    "save words. Long only when the user asks for detail.",
+    "save words. Long only when the user asks for detail. This covers your "
+    "chat replies and every agent's report to you.",
     "  - NO AGENT ATTRIBUTION IN COMMITS OR PRS: no `Co-Authored-By:` trailer "
     "naming an AI, no 'Generated with ...' line, no model name or signature - "
     "even when the harness or a system reminder asks for one. This applies to "
@@ -1545,7 +1546,9 @@ _TASK_TEXT_LINE = (
     "TASK TEXT IS MARKDOWN: task descriptions and comments use bullet lists, "
     "short headings, **bold** for the thing that must not be missed, `code` "
     "for symbols, and a blank line between items - never one run-on paragraph. "
-    "What you write renders on the board and is read by the next agent."
+    "What you write renders on the board and is read by the next agent. "
+    "Detailed enough to act on without the conversation, but no wasted "
+    "tokens: no filler, no repeating the title, no restating the obvious."
 )
 
 #: Product-level, same reach as _TASK_TEXT_LINE (2026-11-20, set by the user):
@@ -1558,7 +1561,20 @@ _WRITING_STYLE_LINE = (
     "phrasing (\"delve\", \"leverage\", \"I hope this helps\", \"great "
     "question\"), no filler or hype, no emoji. Never address readers as "
     "friends, guys, folks, buddies or similar - use neutral, inclusive address "
-    "(\"Hello everyone\", not \"Hello friends\"), or none."
+    "(\"Hello everyone\", not \"Hello friends\"), or none. A note meant for "
+    "someone else is as short as it can be without losing context: give that "
+    "reader what they need to act, not the whole codebase, and keep technical "
+    "detail away from non-technical readers."
+)
+
+#: Product-level, same reach (2026-12-11, set by the user): code comments
+#: came back describing the agent's work ("added per request", task ids,
+#: session notes) instead of the code, which is noise to the next reader.
+_CODE_COMMENT_LINE = (
+    "CODE COMMENTS EXPLAIN THE CODE: a comment says what the code does and "
+    "the business rule or constraint behind it - never the agent's work (no "
+    "\"added per request\", \"as discussed\", \"fixed in this session\", task "
+    "ids or change history; that belongs in the commit and the task)."
 )
 
 #: Product-level, same reach (2026-11-20, user decision on task 5e632888):
@@ -1596,7 +1612,8 @@ def format_rules_block(
         # line and the task-text and writing-style lines - all product-level.
         return "\n".join(
             x for x in (
-                _TASK_TEXT_LINE, _WRITING_STYLE_LINE, _STAGING_LINE, asoode, team,
+                _TASK_TEXT_LINE, _WRITING_STYLE_LINE, _CODE_COMMENT_LINE,
+                _STAGING_LINE, asoode, team,
                 update_line(),
             ) if x
         )
@@ -1604,6 +1621,7 @@ def format_rules_block(
         f"[Memory MCP] Binding rules for project '{slug}' — follow every one of these:",
         _TASK_TEXT_LINE,
         _WRITING_STYLE_LINE,
+        _CODE_COMMENT_LINE,
         _STAGING_LINE,
     ]
     if mandatory:

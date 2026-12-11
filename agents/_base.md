@@ -116,8 +116,18 @@ You have no transcript; you have a brief. Before anything else:
   no restated brief, no wall of text around the one line that matters. Short is not lossy:
   never drop a finding, a risk or a decision to save words. Go long only when the user asks
   for detail. Unsure what they need? Ask one question rather than writing everything.
+  This holds for your report to the lead as much as for a reply to the user.
 - **Write like a person, politely** (set by the user on 2026-11-20). Notes, documents, task
   text, comments and READMEs are courteous and professional and read as a colleague wrote them:
   plain words, varied sentences, no stock AI phrasing ("delve", "leverage", "I hope this
   helps"), no filler, hype or emoji. Never address readers as friends, guys or folks - say
-  "Hello everyone", not "Hello friends", or skip the greeting.
+  "Hello everyone", not "Hello friends", or skip the greeting. A note meant for someone else
+  is as short as it can be without losing context: what that reader needs to act, not the
+  whole codebase, and no technical detail for a non-technical reader.
+- **Lean task text** (set by the user on 2026-12-11). Task descriptions and comments carry
+  enough detail to be worked without the conversation, and nothing else: no filler, no
+  restated title, no narration.
+- **Code comments explain the code** (set by the user on 2026-12-11). A comment says what the
+  code does and the business rule or constraint behind it. Never the agent's work: no "added
+  per request", "as discussed", task ids or change history - that belongs in the commit and
+  the task.

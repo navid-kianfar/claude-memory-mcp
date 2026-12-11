@@ -65,7 +65,7 @@ class TestExplainingTheLock:
     def test_it_offers_both_ways_out(self):
         err = RuntimeError("Conflicting lock is held")
         msg = daemon_client.lock_message(err)
-        assert "127.0.0.1" in msg and "launchctl" in msg
+        assert "127.0.0.1" in msg and daemon_client.stop_command() in msg
 
     def test_an_unrelated_error_is_left_alone(self):
         assert daemon_client.lock_message(RuntimeError("disk full")) is None
@@ -96,7 +96,7 @@ class TestTheConnectionExplainsItself:
         with pytest.raises(duckdb.IOException) as caught:
             connection.get_connection("anything")
         assert "daemon" in str(caught.value)
-        assert "launchctl" in str(caught.value)
+        assert daemon_client.stop_command() in str(caught.value)
 
     def test_other_io_errors_keep_their_own_message(self, monkeypatch):
         from memory_mcp.db import connection
@@ -111,3 +111,21 @@ class TestTheConnectionExplainsItself:
             connection.get_connection("anything")
         assert "No space left" in str(caught.value)
         assert "daemon" not in str(caught.value)
+
+
+class TestStopCommand:
+    def test_names_the_service_setup_installs(self):
+        """The lock hint must name the service the installer registered, or
+        the command it prints fails on the user's machine."""
+        from memory_mcp import setup
+        from memory_mcp.daemon_client import stop_command
+
+        assert f"{setup.LAUNCHD_LABEL}.plist" in stop_command("darwin")
+        assert setup.SYSTEMD_UNIT in stop_command("linux")
+
+    def test_lock_message_carries_the_platform_command(self):
+        from memory_mcp.daemon_client import lock_message, stop_command
+
+        msg = lock_message(Exception("Conflicting lock is held"))
+        assert msg is not None
+        assert stop_command() in msg

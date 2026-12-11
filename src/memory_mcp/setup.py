@@ -34,7 +34,12 @@ import urllib.request
 from pathlib import Path
 
 from memory_mcp.config import settings
-from memory_mcp.constants import LEGACY_MERGE_DRIVER_NAME, MERGE_DRIVER_NAME
+from memory_mcp.constants import (
+    LAUNCHD_LABEL,
+    LEGACY_MERGE_DRIVER_NAME,
+    MERGE_DRIVER_NAME,
+    SYSTEMD_UNIT,
+)
 from memory_mcp.harnesses.base import REPO_DIR
 
 # Re-exports: the Claude wiring moved to harnesses/claude.py, but these names
@@ -71,8 +76,6 @@ from memory_mcp.harnesses.claude import (  # noqa: F401
 )
 from memory_mcp.harnesses.claude import ClaudeHarness  # noqa: F401
 
-LAUNCHD_LABEL = "com.claude-memory-mcp.daemon"
-SYSTEMD_UNIT = "memory-mcp.service"
 DAEMON_START_TIMEOUT = 60.0
 
 

@@ -502,3 +502,17 @@ class TestTheWritingStyleLine:
         assert _WRITING_STYLE_LINE in format_rules_block("p-no-rules", [], [])
         rule = SimpleNamespace(title="t", content="c")
         assert _WRITING_STYLE_LINE in format_rules_block("p-rules", [rule], [])
+
+
+class TestTheCodeCommentLine:
+    def test_present_with_and_without_project_rules(self):
+        """Product-level: comments describe code and business logic, never
+        the agent's work - on projects with and without their own rules."""
+        from types import SimpleNamespace
+
+        from memory_mcp.enforcement import _CODE_COMMENT_LINE, format_rules_block
+
+        assert "business rule" in _CODE_COMMENT_LINE
+        assert _CODE_COMMENT_LINE in format_rules_block("p-no-rules", [], [])
+        rule = SimpleNamespace(title="t", content="c")
+        assert _CODE_COMMENT_LINE in format_rules_block("p-rules", [rule], [])

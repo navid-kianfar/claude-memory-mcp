@@ -8,6 +8,7 @@ is what the user can observe: the branch tip, the task rows, the files under
 import json
 import os
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -248,7 +249,10 @@ class TestApply:
         answer = _redate("apply", repo)
         inside = next(t for t in answer["tasks"]["tasks"] if t["id"] == history["inside"])
         assert (inside["comments"], inside["attachments"], inside["time_entries"]) == (1, 1, 1)
-        assert answer["tasks"]["undo_file"].startswith(str(repo.journal_directory()))
+        # Resolve both sides: on macOS the temp dir under /var is a symlink to /private/var,
+        # and the undo path comes back resolved while journal_directory() does not.
+        undo_file = Path(answer["tasks"]["undo_file"]).resolve()
+        assert undo_file.is_relative_to(repo.journal_directory().resolve())
 
     def test_bound_project_gets_the_asoode_note(self, history, repo, monkeypatch):
         import memory_mcp.db.registry as registry

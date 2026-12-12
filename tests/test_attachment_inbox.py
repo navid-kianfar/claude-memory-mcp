@@ -662,7 +662,8 @@ class TestWhatTheSessionIsTold:
         attached = container.task_service.attachments(project, task.id)
 
         assert len(attached) == 1
-        assert f'memory_task_detach(attachment_id="{attached[0].id}")' in body
+        assert "memory_more(tool='memory_task_detach'" in body
+        assert f"'attachment_id': '{attached[0].id}'" in body
 
 
 # ---------- binding ----------

@@ -219,7 +219,8 @@ class SyncPausedError(MemoryMCPError):
     def __init__(self, slug: str) -> None:
         super().__init__(
             f"Sync with the board is paused for '{slug}'. Local changes are being "
-            "kept in the queue; resume sync first (memory_asoode_resume or "
+            "kept in the queue; resume sync first (memory_asoode_resume via "
+            "memory_more, or "
             f"`memory-mcp asoode resume {slug}`) and they will go out together."
         )
 
@@ -922,7 +923,7 @@ class TaskBridge:
         if not links:
             raise RoutingError(
                 f"'{slug}' is not linked to any asoode board, so it cannot target "
-                f"{target!r}. Attach one with memory_asoode_attach."
+                f"{target!r}. Attach one with memory_asoode_attach (via memory_more)."
             )
         for link in links:
             if (link.get("label") or "").strip().lower() == wanted:
@@ -967,7 +968,7 @@ class TaskBridge:
                 raise RoutingError(
                     f"{path!r} is absolute, but '{slug}' has no registered folder "
                     "to make it relative to. Pass a repo-relative path, or "
-                    "register the folder with memory_link_folder."
+                    "register the folder with memory_link_folder (via memory_more)."
                 )
             rel = None
             for base, candidate in (
@@ -2214,7 +2215,8 @@ class TaskBridge:
                 "backfill_available": len(pending),
                 "backfill_hint": (
                     f"{len(pending)} existing task(s) are not on this board yet. "
-                    "Re-run with backfill=True, or call memory_asoode_push, to "
+                    "Re-run with backfill=True, or call memory_asoode_push (via "
+                    "memory_more), to "
                     "mirror them."
                 ) if pending else None,
             }
@@ -2483,7 +2485,8 @@ class TaskBridge:
         if not get_project_links(slug):
             raise ProviderError(
                 f"'{slug}' is not linked to an asoode board yet - attach one with "
-                "memory_asoode_attach, or create one with memory_asoode_link."
+                "memory_asoode_attach, or create one with memory_asoode_link (both "
+                "via memory_more)."
             )
         if self.is_paused(slug):
             raise SyncPausedError(slug)

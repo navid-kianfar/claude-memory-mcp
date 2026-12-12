@@ -168,7 +168,8 @@ class TestDiscoverability:
         ctx = _service(project, bind=False).start(project)
         assert "NOT BOUND TO AN ASOODE BOARD" in ctx.task_instructions
         assert "ASK THEM" in ctx.task_instructions
-        assert f"memory_asoode_link(project='{project}')" in ctx.task_instructions
+        assert "memory_more(tool='memory_asoode_link'" in ctx.task_instructions
+        assert f"arguments={{'project': '{project}'}}" in ctx.task_instructions
 
     def test_the_ask_offers_boards_that_already_exist(self, project, monkeypatch):
         """So the choice can be made by NAME, without going to look up an id."""

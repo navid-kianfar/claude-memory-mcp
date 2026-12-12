@@ -36,7 +36,8 @@ _STEPS = (
     "search the repo, read the file. A rule whose path is wrong needs the path "
     "fixed (rewrite), not the rule deleted.",
 
-    "3. Then propose operations with memory_digest_propose. One op per change, "
+    "3. Then propose operations with memory_digest_propose (every "
+    "memory_digest_* tool is called via memory_more). One op per change, "
     "each with a `reason` a person can judge:\n"
     "   - `rewrite`  same rule, said clearly. Use it for a rule that is vague, "
     "contradicts itself, or names a path that changed.\n"

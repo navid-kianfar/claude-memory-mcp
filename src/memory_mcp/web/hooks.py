@@ -327,7 +327,9 @@ def _unregistered_intro(cwd: str) -> str:
         f"[Memory MCP] This folder ({folder.name}) is NOT a memory project, so "
         "nothing this session learns - rules, decisions, tasks - is being stored. "
         "If the user is working on a project here, ask whether to register it, "
-        f"then call memory_init_project(slug, project_path='{cwd}') and "
+        "then call memory_more(tool='memory_init_project', arguments="
+        f"{{'slug': '<slug>', 'display_name': '<name>', "
+        f"'project_path': '{cwd}'}}) and "
         "memory_session_start before recording anything."
     )
 

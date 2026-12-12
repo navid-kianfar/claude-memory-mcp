@@ -133,14 +133,15 @@ def asoode_intro(slug: str) -> str:
             f"blocked/blocker/paused/cancelled tasks; stop to ask when the work "
             f"needs a decision only the user can make, and stop the clock when you "
             f"do (memory_task_update state='blocked'). Tools: memory_asoode_status "
-            f"/ _link / _push / _links, and memory_task_plan for a request with "
-            f"several deliverables."
+            f"/ _link / _push / _links (via memory_more), and memory_task_plan "
+            f"for a request with several deliverables."
         )
     if _asoode_pat_configured():
         return (
             " asoode is the task manager this server bridges to; an asoode token is "
             "configured on this machine but this project is NOT bound to a board. "
-            "memory_asoode_link(project) would create one and mirror this queue onto "
+            "memory_asoode_link(project) (via memory_more) would create one and mirror "
+            "this queue onto "
             "it, making the work visible outside the session - offer that if asoode "
             "comes up, but never bind unprompted."
         )

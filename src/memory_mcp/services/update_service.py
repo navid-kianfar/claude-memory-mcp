@@ -323,7 +323,8 @@ class UpdateService:
             "3. Update Python dependencies (in case requirements changed):",
             "   uv sync",
             "4. Restart Claude Code to load the new MCP server version.",
-            "5. Verify with memory_version() - it should show the new version.",
+            "5. Verify with memory_more(tool='memory_version') - it should show "
+            "the new version.",
         ]
 
         if source == "github_releases":

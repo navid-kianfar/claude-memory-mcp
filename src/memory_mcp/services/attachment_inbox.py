@@ -576,7 +576,8 @@ class AttachmentInboxService:
         pending.notice = (
             f"[Memory MCP] The user attached {pending.filename}; it is now on "
             f'"{_clean(only["title"])}" ({only["id"]}). If that is wrong: '
-            f'memory_task_detach(attachment_id="{attachment.id}").'
+            f"memory_more(tool='memory_task_detach', "
+            f"arguments={{'attachment_id': '{attachment.id}'}})."
         )
         self._inbox.set_notice(project, pending.id, pending.notice)
 
@@ -691,7 +692,8 @@ class AttachmentInboxService:
         if pending.bound_task_id:
             raise PendingAttachmentBoundError(
                 f"The file parked as {pending_id} is already on task "
-                f"{pending.bound_task_id}; use memory_task_detach to remove it."
+                f"{pending.bound_task_id}; use memory_task_detach (via memory_more) "
+                "to remove it."
             )
         already = self._inbox.dismissed_at(project, pending_id) is not None
         blob_deleted = False

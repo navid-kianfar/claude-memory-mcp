@@ -130,7 +130,8 @@ class DigestService:
             ]
             answer["warning"] = (
                 "A previous proposal is still waiting for the user's decision. "
-                "Resolve it (memory_digest_apply or memory_digest_reject) before "
+                "Resolve it (memory_digest_apply or memory_digest_reject, via "
+                "memory_more) before "
                 "proposing another, or the two proposals will overlap."
             )
         return answer
@@ -226,7 +227,8 @@ class DigestService:
             "summary": self._proposal_summary(stored, corpus),
             "next_step": (
                 "Show these diffs to the user, with the reason for each. Then call "
-                "memory_digest_apply(digest_id, approve=[op ids the user approved]). "
+                "memory_digest_apply(digest_id, approve=[op ids the user approved]) "
+                "via memory_more. "
                 "memory_digest_reject(digest_id) drops the whole proposal."
             ),
         }

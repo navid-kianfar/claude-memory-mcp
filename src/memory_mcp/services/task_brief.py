@@ -161,7 +161,8 @@ def pause_summary(project: str, pause: dict, queued_ops: int, overdue: bool) -> 
     if overdue:
         text += (
             f" The planned end ({until}) has arrived: ask the user, once, whether "
-            f"to resume now with memory_asoode_resume. Keep it paused until they "
+            f"to resume now with memory_asoode_resume (via memory_more). Keep it "
+            f"paused until they "
             f"say so - it never resumes on its own."
         )
     return text
@@ -214,7 +215,8 @@ _UNBOUND_ASK_TAIL = (
 _UNBOUND_NO_BOARDS = (
     "\nNo existing boards were readable, so the offer is simply: create one "
     "for this project?\n"
-    "  create -> memory_asoode_link(project='{project}')"
+    "  create -> memory_more(tool='memory_asoode_link', "
+    "arguments={{'project': '{project}'}})"
 )
 
 
@@ -245,10 +247,11 @@ def unbound_hint(project: str, boards: list | None = None) -> str:
         if len(boards) > 12:
             lines.append(f"  ... and {len(boards) - 12} more")
         lines.append(
-            "\n  use one of these -> memory_asoode_attach(project='"
-            + project + "', work_package_id='<id from above>')"
-            "\n  or a new board   -> memory_asoode_link(project='"
-            + project + "')"
+            "\n  use one of these -> memory_more(tool='memory_asoode_attach', "
+            "arguments={'project': '" + project
+            + "', 'work_package_id': '<id from above>'})"
+            "\n  or a new board   -> memory_more(tool='memory_asoode_link', "
+            "arguments={'project': '" + project + "'})"
         )
     else:
         lines.append(_UNBOUND_NO_BOARDS.format(project=project))

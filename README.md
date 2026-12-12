@@ -712,6 +712,30 @@ A React single-page app served by the daemon at `/`:
 
 ## MCP tools
 
+Only the **core** tools are listed to the client, so a harness that sends every
+tool schema on every request (ZCode, OpenCode, Codex, or Claude Code with tool
+search off) pays for about 23 tools instead of 80-odd:
+
+`memory_session_start`, `memory_session_end`, `memory_task_add`,
+`memory_task_start`, `memory_task_done`, `memory_task_update`,
+`memory_task_stop`, `memory_task_comment`, `memory_task_get`,
+`memory_task_list`, `memory_task_claim_next`, `memory_task_plan`,
+`memory_task_attach`, `memory_stage`, `memory_staging_list`, `memory_store`,
+`memory_update`, `memory_search`, `memory_list`, `memory_get_rules`,
+`memory_add_rule`, `memory_update_rule`, and `memory_more`.
+
+Every other tool below is reached through `memory_more`, under its own name and
+with the same arguments, result and errors:
+
+- `memory_more()` lists them with a one-line summary each;
+- `memory_more(query="pause asoode sync")` returns the matching tools with
+  their input schemas;
+- `memory_more(tool="memory_asoode_status", arguments={"project": "my-app"})`
+  runs one.
+
+A permission rule that names a moved tool (`mcp__memory__memory_asoode_push`)
+no longer matches anything; allow `mcp__memory__memory_more` instead.
+
 The tools, by area:
 
 | Area | Tools |

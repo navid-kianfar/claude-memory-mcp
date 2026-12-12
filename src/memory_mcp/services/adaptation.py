@@ -25,11 +25,12 @@ _STEPS = (
     "can answer (which component library this project actually uses, whether a "
     "convention should apply at all), ASK THE USER in chat and wait. Do not "
     "invent an answer.",
-    "4. Call memory_adapt_pending(memory_id, title, content) with the rewritten "
+    "4. Call memory_adapt_pending(memory_id, title, content) (via memory_more) "
+    "with the rewritten "
     "text. That clears the pending flag: the rule joins this session's rules "
     "from then on, and syncs to the project's .agent-memory/ snapshot.",
     "5. If a rule simply does not belong in this project, call "
-    "memory_discard_pending(memory_id, reason) instead.",
+    "memory_discard_pending(memory_id, reason) (via memory_more) instead.",
 )
 
 

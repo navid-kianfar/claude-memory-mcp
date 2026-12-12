@@ -1,6 +1,10 @@
 """FastMCP server - thin tool layer over the service container.
 
-Each @mcp.tool() is a minimal wrapper:
+Core tools are registered with @mcp.tool() and listed to every client; the
+rest use @extended_tool() and are reached through memory_more (see
+memory_mcp.tool_tiers for why and how).
+
+Each tool is a minimal wrapper:
 1. Resolve the project (explicit > active > CWD-detected)
 2. Build a request model from inputs
 3. Call the service method
@@ -17,6 +21,7 @@ from memory_mcp.container import container
 from memory_mcp.db.connection import is_fatal
 from memory_mcp.enforcement import never_started_warning, rules_digest
 from memory_mcp.services.adaptation import adaptation_brief
+from memory_mcp.tool_tiers import extended_tool, register_more
 from memory_mcp.exceptions import MemoryMCPError, MemoryNotFoundError
 from memory_mcp.utils.decomposition import decomposition_hint, format_hint
 from memory_mcp.models import (
@@ -44,13 +49,22 @@ ALWAYS, at the very start of a conversation that involves a project:
      whole conversation. If a request conflicts with a rule, say so rather than
      silently violating it.
 
+TOOLS NOT IN YOUR LIST: only the routine tools are listed, to keep every
+request small. The rest - asoode binding and sync, digests, templates, rule
+approval and import, the attachment inbox, task archive/delete/bulk/release,
+project admin, the embedding model, redate, version - are called through
+memory_more: memory_more(query="...") finds a tool and returns its schema,
+memory_more(tool="memory_asoode_status", arguments={"project": "<slug>"}) runs
+it with the same arguments, result and errors as a direct call. Below, "(via
+memory_more)" marks such a tool.
+
 DURING the conversation:
   - When a decision, architecture choice, or important context is established,
     store it with memory_store (categories: decision, architecture, devops,
     feedback, sprint, reference, developer_docs, project_plan).
   - When the user sets a rule ("always X", "never Y"), use memory_add_rule with
     rule_type 'mandatory' or 'forbidden'. Edit rules with memory_update_rule and
-    remove them with memory_delete_rule.
+    remove them with memory_delete_rule (via memory_more).
   - Before significant work, if rules may have drifted out of context, call
     memory_get_rules to reload them. Many tool responses also include an
     "active_rules" reminder - keep honoring it.
@@ -112,7 +126,8 @@ asked: if the session ends after the first one, the rest are still there.
 
 ASOODE is the task manager this server bridges to. A project can be BOUND to an
 asoode work package (a board), and the binding changes what the task list means.
-  - memory_asoode_status shows which asoode and whether a PAT is stored. The PAT
+  - memory_asoode_status (via memory_more, as every memory_asoode_* tool is)
+    shows which asoode and whether a PAT is stored. The PAT
     is machine-wide: stored once, shared by every project, never per project and
     never asked for twice. If none is stored, tell the user to run
     `memory-mcp asoode set-pat` - do NOT accept a token in chat, because a PAT
@@ -159,6 +174,7 @@ nothing is ever silently written to "whatever was last used".
 """
 
 mcp = FastMCP("memory-mcp", instructions=SERVER_INSTRUCTIONS)
+register_more(mcp)
 
 # Server mode: require a valid bearer token on every MCP call. FastMCP wraps the
 # /mcp endpoint in auth middleware when `mcp.auth` is set. In local mode (the
@@ -186,8 +202,8 @@ def _resolve(project: str | None) -> str:
     if not project or not project.strip():
         raise ValueError(
             "No project specified. Pass project=<slug> explicitly "
-            "(memory_list_projects lists them); every project-scoped call "
-            "names its project."
+            "(memory_more(tool='memory_list_projects') lists them); every "
+            "project-scoped call names its project."
         )
     return project.strip()
 
@@ -414,7 +430,7 @@ def _error(e: Exception) -> dict:
 # ---------- Version ----------
 
 
-@mcp.tool()
+@extended_tool()
 def memory_asoode_link(
     project: str | None = None,
     project_title: str | None = None,
@@ -449,7 +465,7 @@ def memory_asoode_link(
     return _safe(_run)
 
 
-@mcp.tool()
+@extended_tool()
 def memory_asoode_attach(
     external_ref: str | None = None,
     work_package_id: str | None = None,
@@ -500,7 +516,7 @@ def memory_asoode_attach(
     return _safe(_run)
 
 
-@mcp.tool()
+@extended_tool()
 def memory_asoode_link_update(
     link_id: int,
     match_paths: list[str] | None = None,
@@ -534,7 +550,7 @@ def memory_asoode_link_update(
     return _safe(_run)
 
 
-@mcp.tool()
+@extended_tool()
 def memory_asoode_boards(
     asoode_project_id: str | None = None, provider: str | None = None,
 ) -> dict:
@@ -550,7 +566,7 @@ def memory_asoode_boards(
     return _safe(_run)
 
 
-@mcp.tool()
+@extended_tool()
 def memory_asoode_push(project: str | None = None, include_done: bool = True) -> dict:
     """Mirror this project's local tasks onto its linked asoode board.
 
@@ -575,7 +591,7 @@ def memory_asoode_push(project: str | None = None, include_done: bool = True) ->
     return _safe(_run)
 
 
-@mcp.tool()
+@extended_tool()
 def memory_asoode_reconcile(project: str | None = None) -> dict:
     """Pull tasks added on the board that are not in the local list yet.
 
@@ -592,7 +608,7 @@ def memory_asoode_reconcile(project: str | None = None) -> dict:
     return _safe(_run)
 
 
-@mcp.tool()
+@extended_tool()
 def memory_asoode_import(project: str | None = None) -> dict:
     """Pull tasks FROM the linked asoode boards into this project's task list.
 
@@ -610,7 +626,7 @@ def memory_asoode_import(project: str | None = None) -> dict:
     return _safe(_run)
 
 
-@mcp.tool()
+@extended_tool()
 def memory_asoode_columns(project: str | None = None, apply: bool = False) -> dict:
     """Show - or apply - the standard column and role-label scheme on EVERY
     board this project is linked to.
@@ -648,7 +664,7 @@ def memory_asoode_columns(project: str | None = None, apply: bool = False) -> di
     return _safe(_run)
 
 
-@mcp.tool()
+@extended_tool()
 def memory_asoode_links(project: str | None = None) -> dict:
     """Show which asoode boards this memory project is linked to, and the
     path->board bindings the committed manifest proposes.
@@ -696,7 +712,8 @@ def memory_task_attach(
     `filename` renames it for display. Attachments mirror to the remote task
     automatically on the next flush, once and only once, on every platform that
     supports them; attaching the same bytes to the same task again returns the
-    attachment it already has. A wrong one is removed with memory_task_detach.
+    attachment it already has. A wrong one is removed with memory_task_detach
+    (via memory_more).
 
     Limits: 25 MB, and an empty file is refused.
     """
@@ -719,7 +736,7 @@ def memory_task_attach(
     return _safe(_run)
 
 
-@mcp.tool()
+@extended_tool()
 def memory_task_detach(attachment_id: str, project: str | None = None) -> dict:
     """Remove an attachment from its task, locally and on the linked board.
 
@@ -745,7 +762,7 @@ def memory_task_detach(attachment_id: str, project: str | None = None) -> dict:
     return _safe(_run)
 
 
-@mcp.tool()
+@extended_tool()
 def memory_task_attachments(task_id: str, project: str | None = None) -> dict:
     """List the files attached to a task, with whether each has been mirrored."""
     def _run():
@@ -759,7 +776,7 @@ def memory_task_attachments(task_id: str, project: str | None = None) -> dict:
     return _safe(_run)
 
 
-@mcp.tool()
+@extended_tool()
 def memory_attachment_inbox(
     project: str | None = None, limit: int = 50, offset: int = 0,
 ) -> dict:
@@ -778,7 +795,7 @@ def memory_attachment_inbox(
     return _safe(_run)
 
 
-@mcp.tool()
+@extended_tool()
 def memory_attachment_dismiss(pending_id: str, project: str | None = None) -> dict:
     """Dismiss a parked compose-box file the user does not want on a task.
 
@@ -896,7 +913,7 @@ def _attach_similar(answer: dict, slug: str, created: list[dict]) -> None:
     )
 
 
-@mcp.tool()
+@extended_tool()
 def memory_asoode_pause(
     project: str | None = None, until: str | None = None, reason: str | None = None,
 ) -> dict:
@@ -921,7 +938,7 @@ def memory_asoode_pause(
     return _safe(_run)
 
 
-@mcp.tool()
+@extended_tool()
 def memory_asoode_resume(project: str | None = None) -> dict:
     """Resume board sync for a project and send everything queued while paused.
 
@@ -939,7 +956,7 @@ def memory_asoode_resume(project: str | None = None) -> dict:
     return _safe(_run)
 
 
-@mcp.tool()
+@extended_tool()
 def memory_asoode_status(project: str | None = None) -> dict:
     """Show the asoode integration config: which server, and whether a PAT is stored.
 
@@ -976,7 +993,7 @@ def memory_asoode_status(project: str | None = None) -> dict:
     return _safe(_run)
 
 
-@mcp.tool()
+@extended_tool()
 def memory_version() -> dict:
     """Get the current version of the Memory MCP server and configuration."""
     from memory_mcp import __version__
@@ -993,7 +1010,7 @@ def memory_version() -> dict:
 # ---------- Projects ----------
 
 
-@mcp.tool()
+@extended_tool()
 def memory_init_project(
     slug: str,
     display_name: str,
@@ -1013,7 +1030,7 @@ def memory_init_project(
     return _safe(_run)
 
 
-@mcp.tool()
+@extended_tool()
 def memory_load_from_folder(path: str) -> dict:
     """Load a project from a local folder.
 
@@ -1028,7 +1045,7 @@ def memory_load_from_folder(path: str) -> dict:
     return _safe(_run)
 
 
-@mcp.tool()
+@extended_tool()
 def memory_link_folder(path: str, project: str | None = None) -> dict:
     """Bind a project to a source folder for git-synced memory.
 
@@ -1043,7 +1060,7 @@ def memory_link_folder(path: str, project: str | None = None) -> dict:
     return _safe(_run)
 
 
-@mcp.tool()
+@extended_tool()
 def memory_rename_project(
     display_name: str,
     project: str | None = None,
@@ -1059,14 +1076,14 @@ def memory_rename_project(
     return _safe(_run)
 
 
-@mcp.tool()
+@extended_tool()
 def memory_list_projects() -> dict:
     """List all registered projects."""
     projects = container.project_service.list_all()
     return {"projects": [p.model_dump(mode="json") for p in projects]}
 
 
-@mcp.tool()
+@extended_tool()
 def memory_project_info(project: str | None = None) -> dict:
     """Get detailed info for a project."""
     def _run():
@@ -1172,7 +1189,7 @@ def memory_search(
     return _safe(_run)
 
 
-@mcp.tool()
+@extended_tool()
 def memory_recall(
     project: str | None = None,
     memory_id: str | None = None,
@@ -1229,7 +1246,7 @@ def memory_update(
     return _safe(_run)
 
 
-@mcp.tool()
+@extended_tool()
 def memory_delete(
     memory_id: str,
     project: str | None = None,
@@ -1352,7 +1369,7 @@ def memory_staging_list(
 # ---------- Provenance ----------
 
 
-@mcp.tool()
+@extended_tool()
 def memory_provenance(memory_id: str, project: str | None = None) -> dict:
     """Get the full audit trail for a memory."""
     def _run():
@@ -1440,7 +1457,7 @@ def memory_update_rule(
     return _safe(_run)
 
 
-@mcp.tool()
+@extended_tool()
 def memory_delete_rule(
     rule_id: str,
     project: str | None = None,
@@ -1457,7 +1474,7 @@ def memory_delete_rule(
     return _safe(_run)
 
 
-@mcp.tool()
+@extended_tool()
 def memory_approve_rule(rule_id: str, project: str | None = None) -> dict:
     """Approve a proposed rule (server mode, admin only) so it becomes enforced.
 
@@ -1475,7 +1492,7 @@ def memory_approve_rule(rule_id: str, project: str | None = None) -> dict:
     return _safe(_run)
 
 
-@mcp.tool()
+@extended_tool()
 def memory_revoke_rule(rule_id: str, project: str | None = None) -> dict:
     """Revoke a rule (server mode, admin only): it stops being enforced but is
     kept for audit and can be re-approved later."""
@@ -1490,7 +1507,7 @@ def memory_revoke_rule(rule_id: str, project: str | None = None) -> dict:
     return _safe(_run)
 
 
-@mcp.tool()
+@extended_tool()
 def memory_add_rule_bulk(
     rule_type: str,
     title: str,
@@ -1535,7 +1552,7 @@ def _template_by_name(name: str):
     return template
 
 
-@mcp.tool()
+@extended_tool()
 def memory_list_templates() -> dict:
     """List reusable rule/memory templates that can be applied to new projects."""
     def _run():
@@ -1544,7 +1561,7 @@ def memory_list_templates() -> dict:
     return _safe(_run)
 
 
-@mcp.tool()
+@extended_tool()
 def memory_create_template(name: str, description: str | None = None) -> dict:
     """Create a reusable template - a named set of default rules/memories that
     can be applied when creating new projects so they need not be re-typed."""
@@ -1554,7 +1571,7 @@ def memory_create_template(name: str, description: str | None = None) -> dict:
     return _safe(_run)
 
 
-@mcp.tool()
+@extended_tool()
 def memory_add_template_rule(
     template: str,
     rule_type: str,
@@ -1574,7 +1591,7 @@ def memory_add_template_rule(
     return _safe(_run)
 
 
-@mcp.tool()
+@extended_tool()
 def memory_apply_template(template: str, project: str | None = None) -> dict:
     """Apply a template's rules/memories into a project (by template name)."""
     def _run():
@@ -1585,7 +1602,7 @@ def memory_apply_template(template: str, project: str | None = None) -> dict:
     return _safe(_run)
 
 
-@mcp.tool()
+@extended_tool()
 def memory_import_rules(
     source_project: str,
     memory_ids: list[str],
@@ -1619,7 +1636,7 @@ def memory_import_rules(
     return _safe(_run)
 
 
-@mcp.tool()
+@extended_tool()
 def memory_pending_list(project: str | None = None) -> dict:
     """List imported memories still waiting to be adapted to this project.
 
@@ -1637,7 +1654,7 @@ def memory_pending_list(project: str | None = None) -> dict:
     return _safe(_run)
 
 
-@mcp.tool()
+@extended_tool()
 def memory_adapt_pending(
     memory_id: str,
     title: str,
@@ -1662,7 +1679,7 @@ def memory_adapt_pending(
     return _safe(_run)
 
 
-@mcp.tool()
+@extended_tool()
 def memory_discard_pending(
     memory_id: str, reason: str | None = None, project: str | None = None,
 ) -> dict:
@@ -1693,7 +1710,7 @@ def _digest_local(slug: str) -> None:
         )
 
 
-@mcp.tool()
+@extended_tool()
 def memory_digest(project: str | None = None, categories: list[str] | None = None) -> dict:
     """Review this project's memory for overlap, staleness and misfiling.
 
@@ -1717,7 +1734,7 @@ def memory_digest(project: str | None = None, categories: list[str] | None = Non
     return _safe(_run)
 
 
-@mcp.tool()
+@extended_tool()
 def memory_digest_propose(
     operations: list[dict],
     digest_id: str | None = None,
@@ -1762,7 +1779,7 @@ def memory_digest_propose(
     return _safe(_run)
 
 
-@mcp.tool()
+@extended_tool()
 def memory_digest_apply(
     digest_id: str,
     approve: list[str] | None = None,
@@ -1788,7 +1805,7 @@ def memory_digest_apply(
     return _safe(_run)
 
 
-@mcp.tool()
+@extended_tool()
 def memory_digest_revert(digest_id: str, project: str | None = None) -> dict:
     """Undo an applied digest: every memory it touched goes back exactly as it was.
 
@@ -1802,7 +1819,7 @@ def memory_digest_revert(digest_id: str, project: str | None = None) -> dict:
     return _safe(_run)
 
 
-@mcp.tool()
+@extended_tool()
 def memory_digest_reject(
     digest_id: str, reason: str | None = None, project: str | None = None,
 ) -> dict:
@@ -1814,7 +1831,7 @@ def memory_digest_reject(
     return _safe(_run)
 
 
-@mcp.tool()
+@extended_tool()
 def memory_digest_list(project: str | None = None, limit: int = 20) -> dict:
     """Past digests for this project, and any proposal still awaiting a decision."""
     def _run():
@@ -1824,7 +1841,7 @@ def memory_digest_list(project: str | None = None, limit: int = 20) -> dict:
     return _safe(_run)
 
 
-@mcp.tool()
+@extended_tool()
 def memory_digest_get(digest_id: str, project: str | None = None) -> dict:
     """One digest with its operations and diffs - the proposal, re-read.
 
@@ -1901,8 +1918,9 @@ def memory_task_add(
     refused.
 
     `target` names the board outright: a link label, a work package externalRef,
-    or its id (memory_asoode_links lists them). It wins over `path`, but a path
-    that matched a DIFFERENT board is refused as a contradiction. With neither,
+    or its id (memory_asoode_links, via memory_more, lists them). It wins over
+    `path`, but a path that matched a DIFFERENT board is refused as a
+    contradiction. With neither,
     the task routes to the project's DEFAULT board, which keeps single-board
     projects working unchanged. A wrong name is rejected rather than guessed - a
     task silently landing on the wrong board is worse than a failed create.
@@ -2269,7 +2287,7 @@ def memory_task_done(
     return _safe(_run)
 
 
-@mcp.tool()
+@extended_tool()
 def memory_task_archive(task_id: str, project: str | None = None) -> dict:
     """Take a task out of the list without deleting it.
 
@@ -2283,7 +2301,7 @@ def memory_task_archive(task_id: str, project: str | None = None) -> dict:
     return _safe(_run)
 
 
-@mcp.tool()
+@extended_tool()
 def memory_task_convert(task_id: str, project: str | None = None) -> dict:
     """Promote a sub-task to a task of its own.
 
@@ -2297,7 +2315,7 @@ def memory_task_convert(task_id: str, project: str | None = None) -> dict:
     return _safe(_run)
 
 
-@mcp.tool()
+@extended_tool()
 def memory_task_delete(task_id: str, project: str | None = None) -> dict:
     """Delete a task permanently, with its comments and time entries.
 
@@ -2316,7 +2334,7 @@ def memory_task_delete(task_id: str, project: str | None = None) -> dict:
     return _safe(_run)
 
 
-@mcp.tool()
+@extended_tool()
 def memory_task_bulk(
     task_ids: list[str], action: str, project: str, state: str | None = None,
     target: str | None = None, confirm: bool = False, session_id: str | None = None,
@@ -2402,14 +2420,14 @@ def memory_task_claim_next(
                 "Call memory_task_start to clock on, comment as you go, then "
                 "memory_task_done when it is finished - or "
                 "memory_task_update(state='paused'|'blocked') if you must stop "
-                "short, which also stops the clock. memory_task_release hands it "
-                "back and stops the clock without changing the state."
+                "short, which also stops the clock. memory_task_release (via "
+                "memory_more) hands it back and stops the clock without changing the state."
             ),
         }
     return _safe(_run)
 
 
-@mcp.tool()
+@extended_tool()
 def memory_task_release(
     task_id: str, session_id: str | None = None, project: str | None = None,
 ) -> dict:
@@ -2590,7 +2608,7 @@ def memory_session_end(
 # ---------- Portability ----------
 
 
-@mcp.tool()
+@extended_tool()
 def memory_attach_project(
     project_path: str,
     slug: str | None = None,
@@ -2605,7 +2623,7 @@ def memory_attach_project(
     return _safe(_run)
 
 
-@mcp.tool()
+@extended_tool()
 def memory_make_portable(
     project_path: str,
     project: str | None = None,
@@ -2616,7 +2634,7 @@ def memory_make_portable(
     return _safe(_run)
 
 
-@mcp.tool()
+@extended_tool()
 def memory_sync(project_path: str, slug: str | None = None) -> dict:
     """LEGACY: attach an old-style `.memory-mcp.duckdb` at a folder's root.
 
@@ -2633,7 +2651,7 @@ def memory_sync(project_path: str, slug: str | None = None) -> dict:
 # ---------- Export / Import ----------
 
 
-@mcp.tool()
+@extended_tool()
 def memory_export(export_path: str, project: str | None = None) -> dict:
     """Export all active memories to human-readable .md files."""
     def _run():
@@ -2641,7 +2659,7 @@ def memory_export(export_path: str, project: str | None = None) -> dict:
     return _safe(_run)
 
 
-@mcp.tool()
+@extended_tool()
 def memory_import(import_path: str, project: str | None = None) -> dict:
     """Import memories from exported .md files."""
     def _run():
@@ -2649,7 +2667,7 @@ def memory_import(import_path: str, project: str | None = None) -> dict:
     return _safe(_run)
 
 
-@mcp.tool()
+@extended_tool()
 def memory_import_claude_md(
     path: str,
     project: str | None = None,
@@ -2672,13 +2690,13 @@ def memory_import_claude_md(
 # ---------- Model Management ----------
 
 
-@mcp.tool()
+@extended_tool()
 def memory_model_info() -> dict:
     """Current embedding model + available presets."""
     return container.model_service.info()
 
 
-@mcp.tool()
+@extended_tool()
 def memory_set_model(
     preset: str,
     project: str | None = None,
@@ -2691,7 +2709,7 @@ def memory_set_model(
     return _safe(_run)
 
 
-@mcp.tool()
+@extended_tool()
 def memory_reembed(project: str | None = None) -> dict:
     """Re-embed all active memories with the current model."""
     def _run():
@@ -2702,7 +2720,7 @@ def memory_reembed(project: str | None = None) -> dict:
 # ---------- Redate ----------
 
 
-@mcp.tool()
+@extended_tool()
 def memory_redate(
     action: str,
     project: str | None = None,
@@ -2841,7 +2859,7 @@ def _redate_repo(slug: str, repo: str | None) -> str:
 # ---------- Updates ----------
 
 
-@mcp.tool()
+@extended_tool()
 def memory_check_update() -> dict:
     """Check if a newer version of the Memory MCP server is available.
 

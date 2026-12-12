@@ -360,7 +360,7 @@ class TaskService:
                 f"{parent.title!r} ({parent_id}) is itself a sub-task of "
                 f"{parent.parent_id}, and sub-tasks cannot have sub-tasks. Hang "
                 f"this under {parent.parent_id} instead, or promote the parent "
-                f"first with memory_task_convert."
+                f"first with memory_task_convert (via memory_more)."
             )
         return parent
 

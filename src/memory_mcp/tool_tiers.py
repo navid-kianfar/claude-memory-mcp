@@ -45,6 +45,7 @@ CORE_TOOLS: frozenset[str] = frozenset({
     "memory_stage", "memory_staging_list",
     "memory_store", "memory_update", "memory_search", "memory_list",
     "memory_get_rules", "memory_add_rule", "memory_update_rule",
+    "kalagh_send", "kalagh_send_media", "kalagh_find", "kalagh_read",
 })
 
 # Harnesses name MCP tools with a server prefix; a model sometimes passes that
@@ -171,7 +172,8 @@ def register_more(main: FastMCP) -> None:
         inbox, task archive/delete/bulk/convert/release/detach/attachments,
         project admin (init, link folder, rename, export/import, portable),
         recall, provenance, pending imports, embedding model, redate, version
-        and update checks.
+        and update checks, and the generic Kalagh API (kalagh_call,
+        kalagh_methods, kalagh_integrations).
 
         - memory_more() lists them with a one-line summary each.
         - memory_more(query="pause asoode sync") returns the matching tools
@@ -184,12 +186,11 @@ def register_more(main: FastMCP) -> None:
             call_arguments = arguments or {}
             if name == MORE_TOOL:
                 raise ToolError(f"{MORE_TOOL} cannot run itself.")
-            if name in CORE_TOOLS:
+            server = main if name in CORE_TOOLS else extended
+            try:
                 # A core tool is listed and can be called directly, but a
                 # caller that routed it here still gets its answer.
-                return await _run(main, name, call_arguments)
-            try:
-                return await _run(extended, name, call_arguments)
+                return await _run(server, name, call_arguments)
             except NotFoundError:
                 tools = await _extended_tools()
                 known = tuple(t.name for t in tools) + tuple(sorted(CORE_TOOLS))

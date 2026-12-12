@@ -12,13 +12,14 @@
   memory-mcp bind ...   -> route a project to a local or remote backend
   memory-mcp asoode ... -> asoode endpoints + the machine-wide PAT
   memory-mcp provider ... -> task platforms and their credentials
+  memory-mcp kalagh ... -> Kalagh messaging integrations and their API keys
 """
 
 import sys
 
 USAGE = (
     "Usage: memory-mcp "
-    "[stdio|serve|rules|sync|merge-snapshot|setup|update|user|bind|asoode|provider|repair]"
+    "[stdio|serve|rules|sync|merge-snapshot|setup|update|user|bind|asoode|provider|kalagh|repair]"
 )
 
 
@@ -72,6 +73,9 @@ def main() -> None:
     elif cmd == "provider":
         from memory_mcp.provider_cli import main as provider_main
         provider_main(args[1:])
+    elif cmd == "kalagh":
+        from memory_mcp.kalagh_cli import main as kalagh_main
+        kalagh_main(args[1:])
     elif cmd == "repair":
         from memory_mcp.repair_cli import main as repair_main
         sys.exit(repair_main(args[1:]))

@@ -346,9 +346,14 @@ async def _hook_rules(request):
     def _resolve() -> str:
         from memory_mcp.context import detect_project_from_cwd
         from memory_mcp.enforcement import (
-            format_intro, format_session_end, rules_text_for_project,
+            format_intro, format_session_end, note_session_start,
+            rules_text_for_turn,
         )
 
+        if mode == "intro":
+            # Session start fires on a new session and after compaction: the
+            # next per-turn block must carry the rules in full again.
+            note_session_start(identity.session_id or None)
         slug = detect_project_from_cwd(cwd)
         _seen(identity, slug)
         if not slug:
@@ -364,7 +369,9 @@ async def _hook_rules(request):
             )
         if mode == "end":
             return format_session_end(slug)
-        return rules_text_for_project(
+        # Full on a session's first turn and whenever the context may have
+        # lost it; a compact reminder of the titles in between.
+        return rules_text_for_turn(
             slug, cwd=cwd or None, session_id=identity.session_id or None,
             harness=identity.harness,
         )

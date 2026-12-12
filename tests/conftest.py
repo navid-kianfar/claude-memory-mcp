@@ -16,6 +16,7 @@ os.environ.setdefault(
 
 from memory_mcp.config import settings
 import memory_mcp.db.connection as conn_mod
+from memory_mcp import enforcement
 
 
 @pytest.fixture(autouse=True)
@@ -32,6 +33,9 @@ def temp_data_dir(tmp_path):
     # Reset initialization flags so each test gets a fresh schema
     conn_mod._initialized_dbs.clear()
     conn_mod.invalidate_path_cache()
+    # Which session last got the full rules block is daemon memory; a test
+    # must not inherit another test's sessions.
+    enforcement._rules_turns.clear()
 
     yield tmp_path / "memory-mcp"
 

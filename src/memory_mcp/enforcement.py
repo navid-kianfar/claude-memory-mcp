@@ -4,10 +4,14 @@ The goal: keep a project's mandatory/forbidden rules continuously visible to
 Claude so they survive context compaction and never get silently dropped.
 """
 
+import hashlib
 import re
+import threading
 import time
 from dataclasses import dataclass, replace
 from datetime import date
+from collections import OrderedDict
+from collections.abc import Sequence
 from pathlib import Path, PurePosixPath
 
 from memory_mcp.constants import (
@@ -1545,8 +1549,9 @@ def update_line() -> str:
 #: text. The pipeline converts markdown to HTML correctly; the defect was the
 #: input, and a per-project rule cannot carry the fix because most projects
 #: will never have one.
+_TASK_TEXT_LABEL = "TASK TEXT IS MARKDOWN"
 _TASK_TEXT_LINE = (
-    "TASK TEXT IS MARKDOWN: task descriptions and comments use bullet lists, "
+    f"{_TASK_TEXT_LABEL}: task descriptions and comments use bullet lists, "
     "short headings, **bold** for the thing that must not be missed, `code` "
     "for symbols, and a blank line between items - never one run-on paragraph. "
     "What you write renders on the board and is read by the next agent. "
@@ -1557,8 +1562,9 @@ _TASK_TEXT_LINE = (
 #: Product-level, same reach as _TASK_TEXT_LINE (2026-11-20, set by the user):
 #: notes and documents read as machine-written - stock openers, filler, and
 #: casual group address such as "hello friends" - which is not professional.
+_WRITING_STYLE_LABEL = "WRITE LIKE A PERSON, POLITELY"
 _WRITING_STYLE_LINE = (
-    "WRITE LIKE A PERSON, POLITELY: every note, document, comment, task text "
+    f"{_WRITING_STYLE_LABEL}: every note, document, comment, task text "
     "and README is courteous and professional, and reads as written by a "
     "colleague, not generated - plain words, varied sentences, no stock AI "
     "phrasing (\"delve\", \"leverage\", \"I hope this helps\", \"great "
@@ -1575,8 +1581,9 @@ _WRITING_STYLE_LINE = (
 #: Product-level, same reach (2026-12-11, set by the user): code comments
 #: came back describing the agent's work ("added per request", task ids,
 #: session notes) instead of the code, which is noise to the next reader.
+_CODE_COMMENT_LABEL = "CODE COMMENTS EXPLAIN THE CODE"
 _CODE_COMMENT_LINE = (
-    "CODE COMMENTS EXPLAIN THE CODE: a comment says what the code does and "
+    f"{_CODE_COMMENT_LABEL}: a comment says what the code does and "
     "the business rule or constraint behind it - never the agent's work (no "
     "\"added per request\", \"as discussed\", \"fixed in this session\", task "
     "ids or change history; that belongs in the commit and the task)."
@@ -1585,12 +1592,40 @@ _CODE_COMMENT_LINE = (
 #: Product-level, same reach (2026-11-20, user decision on task 5e632888):
 #: sessions kept progress and plans in .md files and CLAUDE.md, invisible to
 #: the board and outliving the work. Staging memories are their home.
+_STAGING_LABEL = "WORKING STATE GOES TO STAGING"
 _STAGING_LINE = (
-    "WORKING STATE GOES TO STAGING: progress, plans, findings and what is left "
+    f"{_STAGING_LABEL}: progress, plans, findings and what is left "
     "go to memory_stage(title, content, task_id=<your task>), never to a new "
     "progress/plan/notes .md file or CLAUDE.md. memory_task_done folds them "
     "into the task; a note with no task expires after 7 days."
 )
+
+
+_CONFLICT_LINE = (
+    "If anything you are about to do conflicts with a rule above, stop and "
+    "tell the user instead of proceeding."
+)
+
+
+def _dynamic_lines(
+    slug: str,
+    *,
+    cwd: str | None,
+    session_id: str | None,
+    harness: str,
+) -> tuple[str, ...]:
+    """The asoode, team and update lines, in that order, empty ones dropped.
+
+    They are rebuilt on every turn in both the full and the compact block:
+    the queue count changes, the team line escalates, the update notice
+    throttles itself.
+    """
+    asoode = asoode_line(slug)
+    team = agent_team_line(
+        cwd=cwd, slug=slug, session_id=session_id, harness=harness,
+    )
+    update = update_line()
+    return tuple(x for x in (asoode, team, update) if x)
 
 
 def format_rules_block(
@@ -1607,21 +1642,17 @@ def format_rules_block(
     `cwd` and `session_id` make the team line stack-aware and let it escalate;
     without them it is the roster line, which is what the CLI path gets.
     """
-    asoode = asoode_line(slug)
-    team = agent_team_line(
-        cwd=cwd, slug=slug, session_id=session_id, harness=harness,
+    dynamic = _dynamic_lines(
+        slug, cwd=cwd, session_id=session_id, harness=harness,
     )
     if not mandatory and not forbidden:
         # A bound project still gets its asoode line: the workflow must not
         # depend on the project happening to have rules. Same for the team
         # line and the task-text and writing-style lines - all product-level.
-        return "\n".join(
-            x for x in (
-                _TASK_TEXT_LINE, _WRITING_STYLE_LINE, _CODE_COMMENT_LINE,
-                _STAGING_LINE, asoode, team,
-                update_line(),
-            ) if x
-        )
+        return "\n".join((
+            _TASK_TEXT_LINE, _WRITING_STYLE_LINE, _CODE_COMMENT_LINE,
+            _STAGING_LINE, *dynamic,
+        ))
     lines = [
         f"[Memory MCP] Binding rules for project '{slug}' — follow every one of these:",
         _TASK_TEXT_LINE,
@@ -1637,17 +1668,45 @@ def format_rules_block(
         lines.append("FORBIDDEN (must never do):")
         for m in forbidden:
             lines.append(f"  - {m.title}: {m.content}")
-    lines.append(
-        "If anything you are about to do conflicts with a rule above, stop and "
-        "tell the user instead of proceeding."
+    lines.append(_CONFLICT_LINE)
+    lines.extend(dynamic)
+    return "\n".join(lines)
+
+
+def format_compact_rules_block(
+    slug: str,
+    mandatory: Sequence,
+    forbidden: Sequence,
+    *,
+    cwd: str | None = None,
+    session_id: str | None = None,
+    harness: str = HARNESS_CLAUDE,
+) -> str:
+    """The per-turn reminder sent once a session already holds the full block.
+
+    Rule titles only, and the product lines by their label; the dynamic lines
+    are exactly the ones the full block would carry.
+    """
+    dynamic = _dynamic_lines(
+        slug, cwd=cwd, session_id=session_id, harness=harness,
     )
-    if asoode:
-        lines.append(asoode)
-    if team:
-        lines.append(team)
-    update = update_line()
-    if update:
-        lines.append(update)
+    lines = [
+        f"[Memory MCP] The full binding rules for project '{slug}' were given "
+        "earlier in this session and every one of them stays binding; "
+        "memory_get_rules reloads their full text. Titles as a reminder:",
+        f"{_TASK_TEXT_LABEL}.",
+        f"{_WRITING_STYLE_LABEL}.",
+        f"{_CODE_COMMENT_LABEL}.",
+        f"{_STAGING_LABEL}.",
+    ]
+    if mandatory:
+        lines.append("MANDATORY (must always do):")
+        lines.extend(f"  - {m.title}" for m in mandatory)
+    if forbidden:
+        lines.append("FORBIDDEN (must never do):")
+        lines.extend(f"  - {m.title}" for m in forbidden)
+    lines.append(_CONFLICT_LINE)
+    lines.extend(dynamic)
     return "\n".join(lines)
 
 
@@ -1775,6 +1834,151 @@ def rules_text_for_project(
         slug, rules.mandatory_rules, rules.forbidden_rules,
         cwd=cwd, session_id=session_id, harness=harness,
     )
+
+
+# ---------- the per-turn rules block, full once and compact after ----------
+#
+# Re-sending every rule in full on every prompt costs the whole rule text each
+# turn (about 29 KB in a project with twenty rules). A session that already
+# holds the full block gets the compact one instead, and the full block comes
+# back whenever the context may have lost it or it may be out of date: the
+# first turn of a session, the first turn after a session-start hook (which
+# fires on a new session and again after compaction, resume and clear), a
+# change to the rule set, and every RULES_FULL_REFRESH_TURNS compact turns.
+#
+# The ledger is in-process and bounded. Losing it - a daemon restart, an
+# evicted session - only means the next turn gets the full block, which is the
+# safe direction: no state can ever produce a block without the rules.
+
+#: Compact turns allowed between two full blocks, as a safety refresh for a
+#: harness whose compaction does not fire the session-start hook.
+RULES_FULL_REFRESH_TURNS = 15
+
+#: Sessions the ledger remembers; the least recently used is dropped first.
+RULES_LEDGER_MAX_SESSIONS = 1024
+
+
+@dataclass(frozen=True)
+class _RulesTurnState:
+    fingerprint: str
+    compact_turns: int
+
+
+class _RulesTurnLedger:
+    """Which rule set each Claude session last received in full, and how many
+    compact turns it has had since. Hook handlers run on worker threads, so
+    every access holds the lock."""
+
+    def __init__(self, max_sessions: int) -> None:
+        self._max_sessions = max_sessions
+        self._states: OrderedDict[str, _RulesTurnState] = OrderedDict()
+        self._lock = threading.Lock()
+
+    def needs_full(self, session_id: str, fingerprint: str) -> bool:
+        with self._lock:
+            state = self._states.get(session_id)
+        if state is None:
+            return True
+        if state.fingerprint != fingerprint:
+            return True
+        return state.compact_turns >= RULES_FULL_REFRESH_TURNS
+
+    def record_full(self, session_id: str, fingerprint: str) -> None:
+        self._put(session_id, _RulesTurnState(fingerprint, 0))
+
+    def record_compact(self, session_id: str) -> None:
+        with self._lock:
+            state = self._states.get(session_id)
+        if state is None:
+            return
+        self._put(session_id, replace(state, compact_turns=state.compact_turns + 1))
+
+    def forget(self, session_id: str) -> None:
+        with self._lock:
+            self._states.pop(session_id, None)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._states.clear()
+
+    def _put(self, session_id: str, state: _RulesTurnState) -> None:
+        with self._lock:
+            self._states[session_id] = state
+            self._states.move_to_end(session_id)
+            while len(self._states) > self._max_sessions:
+                self._states.popitem(last=False)
+
+
+_rules_turns = _RulesTurnLedger(RULES_LEDGER_MAX_SESSIONS)
+
+
+def rules_fingerprint(slug: str, mandatory: Sequence, forbidden: Sequence) -> str:
+    """A digest of everything the full block says about the rules.
+
+    The slug is part of it, so a session that moves to another project's
+    folder gets that project's rules in full.
+    """
+    digest = hashlib.sha256(slug.encode())
+    for kind, rules in (("mandatory", mandatory), ("forbidden", forbidden)):
+        for rule in rules:
+            for part in (kind, str(rule.id), rule.title, rule.content):
+                digest.update(b"\0")
+                digest.update(str(part).encode())
+    return digest.hexdigest()
+
+
+def note_session_start(session_id: str | None) -> None:
+    """A session-start hook fired: the next per-turn block must be full.
+
+    It fires after compaction as well as on a new session, and compaction is
+    exactly when the full rules leave the context.
+    """
+    if not session_id:
+        return
+    _rules_turns.forget(session_id)
+
+
+def rules_text_for_turn(
+    slug: str,
+    *,
+    cwd: str | None = None,
+    session_id: str | None = None,
+    harness: str = HARNESS_CLAUDE,
+) -> str:
+    """The per-turn block for the prompt hook: full or compact, see above.
+
+    Without a session id there is nothing to remember, so the block is full,
+    as it is for the CLI path. Any failure in the compact path falls back to
+    the full block.
+    """
+    rules = container.rules_service.get_rules(slug)
+    mandatory = rules.mandatory_rules
+    forbidden = rules.forbidden_rules
+    if not session_id or (not mandatory and not forbidden):
+        return format_rules_block(
+            slug, mandatory, forbidden,
+            cwd=cwd, session_id=session_id, harness=harness,
+        )
+    try:
+        fingerprint = rules_fingerprint(slug, mandatory, forbidden)
+        if not _rules_turns.needs_full(session_id, fingerprint):
+            text = format_compact_rules_block(
+                slug, mandatory, forbidden,
+                cwd=cwd, session_id=session_id, harness=harness,
+            )
+            _rules_turns.record_compact(session_id)
+            return text
+    except Exception:  # noqa: BLE001 - a broken compact path costs tokens, never the rules
+        fingerprint = None
+    text = format_rules_block(
+        slug, mandatory, forbidden,
+        cwd=cwd, session_id=session_id, harness=harness,
+    )
+    # Recorded only once the full text exists: a failure building it must not
+    # leave the ledger believing the session already holds it.
+    if fingerprint is not None:
+        _rules_turns.record_full(session_id, fingerprint)
+    return text
 
 
 def rules_digest(slug: str) -> dict | None:

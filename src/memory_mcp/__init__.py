@@ -1,3 +1,3 @@
 """Memory MCP Server - Vector-powered project memory with DuckDB."""
 
-__version__ = "0.27.0"
+__version__ = "0.28.0"

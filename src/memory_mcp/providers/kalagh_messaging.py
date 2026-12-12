@@ -35,7 +35,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any, TypeVar
 from urllib.parse import unquote, urlparse
 
-from memory_mcp.providers import kalagh, kalagh_files
+from memory_mcp.providers import kalagh, kalagh_aliases, kalagh_files
 from memory_mcp.providers.kalagh import Integration, KalaghError
 
 # CommunicationPlatformType values (provider-types enums.ts) per platform word.
@@ -54,6 +54,7 @@ CHAT_TYPE_PRIVATE = 1   # ConversationType: 1 Private, 2 Group, 3 Channel, 4 Com
 CHAT_TYPES_ROOM = frozenset({2, 3, 4})
 
 CACHE_TTL_SECONDS = 300.0
+NOT_FOUND_STATUS = 404
 # A deployment's platform changes only on redeploy, so /info is kept longer.
 INFO_TTL_SECONDS = 600.0
 CACHE_MAX_ENTRIES = 1024
@@ -140,11 +141,13 @@ class Kind(StrEnum):
 
 class Tier(IntEnum):
     """How well a name matches. EXACT and WORD are strong and may send on
-    their own; PARTIAL (a piece of a word, "Sir" in "Sircon") never does."""
+    their own; GAPPED ("Sircon Jr" in "Sircon Bay Jr") and PARTIAL (a piece
+    of a word, "Sir" in "Sircon") never do."""
 
     PARTIAL = 1
-    WORD = 2
-    EXACT = 3
+    GAPPED = 2
+    WORD = 3
+    EXACT = 4
 
     @property
     def label(self) -> str:
@@ -241,12 +244,22 @@ class Scope:
         return answer
 
 
+class ResolvedBy(StrEnum):
+    """How a recipient was found: a remembered alias, a provider lookup by
+    name, or an address the caller gave (an id, a phone number, a username)."""
+
+    ALIAS = "alias"
+    LOOKUP = "lookup"
+    ID = "id"
+
+
 @dataclass(frozen=True)
 class Resolution:
     status: Status
     recipient: Recipient | None = None
     candidates: tuple[Recipient, ...] = ()
     from_cache: bool = False
+    resolved_by: ResolvedBy = ResolvedBy.LOOKUP
 
     def as_dict(self, scope_: Scope) -> dict[str, Any]:
         answer = {
@@ -350,12 +363,23 @@ def _words_in_order(wanted: Sequence[str], available: Sequence[str]) -> bool:
     return all(word in remaining for word in wanted)
 
 
+def _words_adjacent(wanted: Sequence[str], available: Sequence[str]) -> bool:
+    """The wanted words appear in `available` next to each other, in order."""
+    span = len(wanted)
+    return any(
+        tuple(available[start:start + span]) == tuple(wanted)
+        for start in range(len(available) - span + 1)
+    )
+
+
 def match_tier(query: str, name: str | None) -> Tier | None:
     """How `name` matches the already-folded `query`, or None.
 
-    EXACT: the same words. WORD: each query word is a whole word of the name,
-    in order ("Sircon" or "Sircon Bay" in "Sircon Bay Jr"). PARTIAL: the query
-    only appears inside a word ("Sir" in "Sircon").
+    EXACT: the same words. WORD: the query words are whole words of the name,
+    next to each other and in order ("Sircon", "Sircon Bay" or "Bay Jr" in
+    "Sircon Bay Jr"). GAPPED: whole words in order with others between them
+    ("Sircon Jr"). PARTIAL: the query only appears inside a word ("Sir" in
+    "Sircon").
     """
     query_words = words(query)
     name_words = words(fold(name))
@@ -363,8 +387,10 @@ def match_tier(query: str, name: str | None) -> Tier | None:
         return None
     if query_words == name_words:
         return Tier.EXACT
-    if _words_in_order(query_words, name_words):
+    if _words_adjacent(query_words, name_words):
         return Tier.WORD
+    if _words_in_order(query_words, name_words):
+        return Tier.GAPPED
     if " ".join(query_words) in " ".join(name_words):
         return Tier.PARTIAL
     return None
@@ -701,10 +727,20 @@ def resolve(
     integration: str | None = None,
     channel: str | None = None,
     use_cache: bool = True,
+    use_aliases: bool = True,
 ) -> tuple[Scope, Resolution]:
-    """Who `to` means. Sends nothing. Raises KalaghError for a request it cannot serve."""
+    """Who `to` means. Sends nothing. Raises KalaghError for a request it cannot serve.
+
+    A remembered alias is checked first and costs no provider call; the
+    provider is asked only when there is none.
+    """
     typed = _check_to(to)
     wanted_kind = _chat_type(chat_type)
+    is_name = not (_USERNAME.fullmatch(typed) or _phone(typed) or _UUID.fullmatch(typed))
+    if is_name and use_aliases:
+        remembered = _alias_hit(typed, platform, wanted_kind, integration, channel)
+        if remembered is not None:
+            return remembered
     scope_ = scope(platform, integration, channel)
 
     username = _USERNAME.fullmatch(typed)
@@ -713,12 +749,14 @@ def resolve(
             raise KalaghError(
                 "username_unsupported", f"{scope_.platform} has no usernames; use a name or number"
             )
-        return scope_, _direct(Field.USERNAME, username.group(1), typed, scope_)
+        direct = _direct(Field.USERNAME, username.group(1), typed, scope_)
+        return scope_, replace(direct, resolved_by=ResolvedBy.ID)
     phone = _phone(typed)
     if phone:
-        return scope_, _direct(Field.PHONE, phone, typed, scope_)
+        direct = _direct(Field.PHONE, phone, typed, scope_)
+        return scope_, replace(direct, resolved_by=ResolvedBy.ID)
     if _UUID.fullmatch(typed):
-        return scope_, _by_id(typed, scope_)
+        return scope_, replace(_by_id(typed, scope_), resolved_by=ResolvedBy.ID)
 
     query = fold(typed)
     key = _name_cache_key(scope_, query, wanted_kind)
@@ -738,6 +776,202 @@ def resolve(
     if resolution.recipient is not None:
         cache.put(key, resolution.recipient)
     return scope_, resolution
+
+
+def _alias_matches(
+    alias: kalagh_aliases.Alias,
+    kind: Kind | None,
+    integration: str | None,
+    channel: str | None,
+) -> bool:
+    if kind is not None and alias.kind != kind.value:
+        return False
+    if integration and alias.integration != integration:
+        return False
+    if channel and channel.strip():
+        wanted = channel.strip()
+        return alias.channel_id == wanted or fold(alias.channel_title) == fold(wanted)
+    return True
+
+
+def _alias_hit(
+    typed: str,
+    platform: str | None,
+    kind: Kind | None,
+    integration: str | None,
+    channel: str | None,
+) -> tuple[Scope, Resolution] | None:
+    """The remembered recipient for this exact name, without asking the provider.
+
+    With no platform given, the alias is used only when it is stored for
+    exactly one platform.
+    """
+    wanted_platform = normalize_platform(platform)
+    stored = kalagh_aliases.find(fold(typed), wanted_platform)
+    usable = tuple(a for a in stored if _alias_matches(a, kind, integration, channel))
+    if len(usable) != 1:
+        return None
+    alias = usable[0]
+    try:
+        kalagh.get_integration(alias.integration)
+    except KalaghError:
+        # The integration was removed on this machine; ask the provider instead.
+        return None
+    remembered_channel = Channel(
+        integration=alias.integration,
+        id=alias.channel_id,
+        title=alias.channel_title,
+        platform=alias.platform_group,
+        platform_name=alias.platform_name,
+    )
+    field, value = (
+        (Field.CHAT, alias.chat_id) if alias.chat_id else (Field.CONTACT, str(alias.contact_id))
+    )
+    recipient = Recipient(
+        name=alias.display_name,
+        kind=Kind(alias.kind),
+        channel=remembered_channel,
+        field=field,
+        value=value,
+        tier=Tier.EXACT,
+    )
+    kalagh_aliases.touch(alias.alias_folded, alias.platform_group)
+    scope_ = Scope(platform=alias.platform_group, channels=(remembered_channel,))
+    resolution = Resolution(
+        Status.FOUND, recipient=recipient, candidates=(recipient,), resolved_by=ResolvedBy.ALIAS
+    )
+    return scope_, resolution
+
+
+def _new_alias(
+    display: str, recipient: Recipient, platform: str, source: kalagh_aliases.Source
+) -> kalagh_aliases.NewAlias:
+    is_chat = recipient.field is Field.CHAT
+    return kalagh_aliases.NewAlias(
+        alias_folded=fold(display),
+        alias_display=display.strip(),
+        platform_group=platform,
+        integration=recipient.channel.integration,
+        channel_id=recipient.channel.id,
+        channel_title=recipient.channel.title,
+        platform_name=recipient.channel.platform_name,
+        chat_id=recipient.value if is_chat else None,
+        contact_id=None if is_chat else recipient.value,
+        kind=recipient.kind.value,
+        display_name=recipient.name,
+        source=source,
+    )
+
+
+def check_remember_as(remember_as: str | None) -> str | None:
+    if remember_as is None or not remember_as.strip():
+        return None
+    name = remember_as.strip()
+    if len(name) > kalagh_aliases.MAX_ALIAS_LENGTH:
+        raise KalaghError(
+            "invalid_alias", f"remember_as may be at most {kalagh_aliases.MAX_ALIAS_LENGTH} characters"
+        )
+    if _USERNAME.fullmatch(name) or _phone(name) or _UUID.fullmatch(name):
+        raise KalaghError("invalid_alias", "remember_as must be a name, not a number, @username or id")
+    return name
+
+
+def remember(
+    to: str, remember_as: str | None, scope_: Scope, resolution: Resolution
+) -> None:
+    """After a successful send or read: keep the name for next time.
+
+    `remember_as` is the user's own choice and is saved as such. Otherwise a
+    name the provider resolved to one exact or whole-word match is saved as
+    `auto`, which never replaces a user's choice.
+    """
+    recipient = resolution.recipient
+    if recipient is None or recipient.field not in (Field.CHAT, Field.CONTACT):
+        return
+    if remember_as:
+        kalagh_aliases.save(_new_alias(remember_as, recipient, scope_.platform, kalagh_aliases.Source.USER))
+        return
+    if resolution.resolved_by is not ResolvedBy.LOOKUP or recipient.tier not in STRONG_TIERS:
+        return
+    kalagh_aliases.save(_new_alias(to, recipient, scope_.platform, kalagh_aliases.Source.AUTO))
+
+
+def forget_alias(alias: str, platform: str | None = None) -> int:
+    """Drop a remembered name, on one platform or on all. Returns how many."""
+    folded = fold(_check_to(alias))
+    return kalagh_aliases.delete(folded, normalize_platform(platform))
+
+
+def aliases(query: str | None = None) -> dict[str, Any]:
+    part = fold(query) if query and query.strip() else None
+    rows = kalagh_aliases.listing(part)
+    return {"count": len(rows), "aliases": [row.as_dict() for row in rows]}
+
+
+@dataclass(frozen=True)
+class Attempt:
+    """The outcome of resolving and then acting on the recipient once."""
+
+    scope: Scope
+    resolution: Resolution
+    answer: Any = None
+    stale_alias: bool = False
+
+
+def _is_stale(exc: KalaghError) -> bool:
+    """Only a not-found from the provider means a stored id stopped existing;
+    a network, auth or validation failure says nothing about the id."""
+    return exc.status == NOT_FOUND_STATUS
+
+
+def attempt(
+    to: str | None,
+    platform: str | None,
+    chat_type: str | None,
+    integration: str | None,
+    channel: str | None,
+    action: Callable[[Recipient], T],
+    remember_as: str | None = None,
+) -> Attempt:
+    """Resolve `to` and run `action` on it, recovering once from a stale id.
+
+    A remembered alias whose id the provider no longer knows is deleted and the
+    name is looked up again; a stale entry of the 5-minute cache is dropped the
+    same way. Ambiguity after that returns candidates, as any lookup does.
+    """
+    scope_, resolution = resolve(to, platform, chat_type, integration, channel)
+    if resolution.recipient is None:
+        return Attempt(scope_, resolution)
+    if remember_as and resolution.recipient.field not in (Field.CHAT, Field.CONTACT):
+        raise KalaghError("remember_needs_chat", "remember_as needs a chat or contact, not a number")
+    try:
+        return Attempt(scope_, resolution, action(resolution.recipient))
+    except KalaghError as exc:
+        if not _is_stale(exc):
+            raise
+        stale_alias = resolution.resolved_by is ResolvedBy.ALIAS
+        if stale_alias:
+            kalagh_aliases.delete(fold(str(to)), scope_.platform)
+        elif resolution.from_cache:
+            forget(scope_, str(to), chat_type, resolution.recipient)
+        else:
+            raise
+    scope_, resolution = resolve(
+        to, platform, chat_type, integration, channel, use_cache=False, use_aliases=False
+    )
+    if resolution.recipient is None:
+        return Attempt(scope_, resolution, stale_alias=stale_alias)
+    return Attempt(scope_, resolution, action(resolution.recipient), stale_alias)
+
+
+def _found_how(result: dict[str, Any], outcome: Attempt) -> dict[str, Any]:
+    result["resolved_by"] = outcome.resolution.resolved_by.value
+    if outcome.stale_alias:
+        result["stale_alias"] = (
+            "the saved mapping for this name no longer worked and was removed"
+            + ("; it was looked up again" if outcome.resolution.recipient else "")
+        )
+    return outcome.scope.note(result)
 
 
 def forget(scope_: Scope, to: str, chat_type: str | None, recipient: Recipient) -> None:
@@ -1077,38 +1311,32 @@ def send(
     chat_type: str | None = None,
     integration: str | None = None,
     channel: str | None = None,
+    remember_as: str | None = None,
 ) -> dict[str, Any]:
     """Resolve and send. Sends only on exactly one strong match.
 
     The answer is a summary built here; the provider's echo of the message
     (content, raw platform payload) never leaves this function.
     """
-    scope_, resolution = resolve(to, platform, chat_type, integration, channel)
-    if resolution.recipient is None:
-        return resolution.as_dict(scope_)
-    recipient = resolution.recipient
-    try:
-        answer = deliver(recipient, message)
-    except KalaghError as exc:
-        if not (resolution.from_cache and exc.status == 404):
-            raise
-        # The cached id went stale (the chat was deleted or re-keyed): resolve
-        # once more from the provider, and send to whatever it says now.
-        forget(scope_, str(to), chat_type, recipient)
-        scope_, resolution = resolve(to, platform, chat_type, integration, channel, use_cache=False)
-        if resolution.recipient is None:
-            return resolution.as_dict(scope_)
-        recipient = resolution.recipient
-        answer = deliver(recipient, message)
-    sent = _sent_message(answer)
-    return scope_.note({
+    alias_name = check_remember_as(remember_as)
+    outcome = attempt(
+        to, platform, chat_type, integration, channel,
+        lambda recipient: deliver(recipient, message),
+        remember_as=alias_name,
+    )
+    recipient = outcome.resolution.recipient
+    if recipient is None:
+        return _found_how(outcome.resolution.as_dict(outcome.scope), outcome)
+    remember(str(to), alias_name, outcome.scope, outcome.resolution)
+    sent = _sent_message(outcome.answer)
+    return _found_how({
         "status": Status.SENT.value,
-        "platform": scope_.platform,
+        "platform": outcome.scope.platform,
         "channel": recipient.channel.label[:MAX_NAME_LENGTH],
         "recipient": recipient.as_summary(),
         "message_id": str(sent["id"]) if sent.get("id") else None,
         "at": sent.get("createdAt") if isinstance(sent.get("createdAt"), str) else None,
-    })
+    }, outcome)
 
 
 def find(
@@ -1122,6 +1350,7 @@ def find(
     return scope_.note({
         "status": status.value,
         "platform": scope_.platform,
+        "resolved_by": resolution.resolved_by.value,
         "candidates": [candidate.as_candidate() for candidate in resolution.candidates],
     })
 
@@ -1279,6 +1508,41 @@ def _can_ask_for_history(page: Mapping[str, Any]) -> bool:
     )
 
 
+@dataclass(frozen=True)
+class ChatPage:
+    rows: list[Mapping[str, Any]]
+    page: Mapping[str, Any]
+    history: dict[str, Any] | None = None
+
+
+def _read_chat(
+    target: Recipient, limit: int, cursor: str | None, moment: datetime | None
+) -> ChatPage:
+    if target.field is not Field.CHAT:
+        raise KalaghError("no_chat", f"{target.name or 'this recipient'} has no stored conversation to read")
+    if moment is not None:
+        rows, page = _page_before_time(target, limit, moment)
+        return ChatPage(rows, page)
+    page = _list_page(target, limit, cursor)
+    rows = list(_rows(page, "messages"))
+    if len(rows) >= limit or page.get("nextCursor") or not _can_ask_for_history(page):
+        return ChatPage(rows, page)
+    # The store holds fewer than asked: ask the platform for ONE older page
+    # (it answers asynchronously), then read the store once more.
+    started = kalagh.call(
+        target.channel.integration,
+        "messages/fetch-history",
+        {"channelId": target.channel.id, "chatId": target.value, "limit": limit},
+    )
+    page = _list_page(target, limit, cursor)
+    history = {
+        "requested": True,
+        "running": isinstance(started, dict) and started.get("running") is True,
+        "note": "older messages arrive in the background; read again in a minute",
+    }
+    return ChatPage(list(_rows(page, "messages")), page, history)
+
+
 def read(
     chat: str | None,
     platform: str | None = None,
@@ -1288,45 +1552,29 @@ def read(
     integration: str | None = None,
     channel: str | None = None,
     before: str | None = None,
+    remember_as: str | None = None,
 ) -> dict[str, Any]:
     """The last `limit` messages of a chat, oldest first. Downloads no media."""
     if not isinstance(limit, int) or isinstance(limit, bool) or not 1 <= limit <= READ_MAX_LIMIT:
         raise KalaghError("invalid_limit", f"limit must be 1..{READ_MAX_LIMIT}")
     cursor, moment = _parse_before(before)
-    scope_, resolution = resolve(chat, platform, chat_type, integration, channel)
-    if resolution.recipient is None:
-        return resolution.as_dict(scope_)
-    target = resolution.recipient
-    if target.field is not Field.CHAT:
-        raise KalaghError("no_chat", f"{target.name or 'this recipient'} has no stored conversation to read")
+    alias_name = check_remember_as(remember_as)
+    outcome = attempt(
+        chat, platform, chat_type, integration, channel,
+        lambda target: _read_chat(target, limit, cursor, moment),
+        remember_as=alias_name,
+    )
+    target = outcome.resolution.recipient
+    if target is None:
+        return _found_how(outcome.resolution.as_dict(outcome.scope), outcome)
+    remember(str(chat), alias_name, outcome.scope, outcome.resolution)
+    fetched: ChatPage = outcome.answer
 
-    history: dict[str, Any] | None = None
-    if moment is not None:
-        rows, page = _page_before_time(target, limit, moment)
-    else:
-        page = _list_page(target, limit, cursor)
-        rows = list(_rows(page, "messages"))
-        if len(rows) < limit and not page.get("nextCursor") and _can_ask_for_history(page):
-            # The store holds fewer than asked: ask the platform for ONE older
-            # page (it answers asynchronously), then read the store once more.
-            started = kalagh.call(
-                target.channel.integration,
-                "messages/fetch-history",
-                {"channelId": target.channel.id, "chatId": target.value, "limit": limit},
-            )
-            page = _list_page(target, limit, cursor)
-            rows = list(_rows(page, "messages"))
-            history = {
-                "requested": True,
-                "running": isinstance(started, dict) and started.get("running") is True,
-                "note": "older messages arrive in the background; read again in a minute",
-            }
-
-    oldest_first = sorted(rows, key=lambda row: str(row.get("createdAt") or ""))
+    oldest_first = sorted(fetched.rows, key=lambda row: str(row.get("createdAt") or ""))
     compact = [message_row(row, target) for row in oldest_first]
     answer: dict[str, Any] = {
         "status": "ok",
-        "platform": scope_.platform,
+        "platform": outcome.scope.platform,
         "channel": target.channel.label,
         "chat": target.as_summary(),
         "fetched": len(compact),
@@ -1336,9 +1584,9 @@ def read(
         compact = [m for m in compact if match_tier(wanted, m["sender"]["name"]) is not None]
         answer["matched"] = len(compact)
     answer["messages"] = compact
-    answer["has_older"] = bool(page.get("nextCursor"))
+    answer["has_older"] = bool(fetched.page.get("nextCursor"))
     if oldest_first:
         answer["older_before"] = oldest_first[0].get("id")
-    if history:
-        answer["history"] = history
-    return scope_.note(answer)
+    if fetched.history:
+        answer["history"] = fetched.history
+    return _found_how(answer, outcome)

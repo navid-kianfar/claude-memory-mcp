@@ -345,7 +345,7 @@ class TestRegistryFileMode:
 
 
 class TestRegistration:
-    def test_register_adds_three_tools(self):
+    def test_register_adds_the_extended_tools(self):
         from fastmcp import FastMCP
 
         server = FastMCP("kalagh-test")
@@ -354,7 +354,10 @@ class TestRegistration:
 
         listed = asyncio.run(server.list_tools())
         names = {tool.name for tool in listed}
-        assert names == {"kalagh_integrations", "kalagh_methods", "kalagh_call"}
+        assert names == {
+            "kalagh_integrations", "kalagh_methods", "kalagh_call",
+            "kalagh_aliases", "kalagh_forget",
+        }
 
 
 class TestMethods:

@@ -7,14 +7,17 @@ compact answer that came back.
 
 import asyncio
 import json
+import sqlite3
 from collections.abc import Callable
 from pathlib import Path
 
 import httpx
 import pytest
 
+from memory_mcp import kalagh_cli
 from memory_mcp.config import settings
-from memory_mcp.providers import kalagh, kalagh_messaging
+from memory_mcp.db import registry
+from memory_mcp.providers import kalagh, kalagh_aliases, kalagh_messaging
 from memory_mcp.tools import kalagh as tools
 
 KEY = "kalagh-messaging-key-0123456789abcdef"
@@ -190,6 +193,7 @@ class TestResolutionByName:
             "recipient": {"name": "Sircon", "kind": "person", "id": "c-sircon"},
             "message_id": "msg-1",
             "at": "2026-12-12T09:00:00.000Z",
+            "resolved_by": "lookup",
         }
         assert fleet.body("messages/send") == {
             "channelId": "ch-wa", "chatId": "c-sircon",
@@ -247,11 +251,21 @@ class TestResolutionByName:
 
         assert answer["recipient"]["id"] == "c-exact"
 
-    def test_a_multi_word_query_matches_whole_words_in_order(self, fleet, whatsapp):
+    def test_a_multi_word_query_matches_adjacent_whole_words(self, fleet, whatsapp):
         whatsapp.chats = [chat("c-1", "Sircon Bay Jr")]
 
         assert tools.kalagh_send("Sircon Bay", text="hi")["recipient"]["id"] == "c-1"
+        assert tools.kalagh_send("Bay Jr", text="hi")["recipient"]["id"] == "c-1"
         assert tools.kalagh_send("Bay Sircon", text="hi")["status"] == "not_found"
+
+    def test_words_with_a_gap_between_them_never_send(self, fleet, whatsapp):
+        whatsapp.chats = [chat("c-1", "Sircon Bay Jr")]
+
+        answer = tools.kalagh_send("Sircon Jr", text="hi")
+
+        assert answer["status"] == "ambiguous"
+        assert [(c["id"], c["tier"]) for c in answer["candidates"]] == [("c-1", "gapped")]
+        assert fleet.sends() == []
 
     def test_separators_split_words(self, fleet, whatsapp):
         whatsapp.chats = [chat("c-1", "sircon_bay-team")]
@@ -288,7 +302,7 @@ class TestResolutionByName:
 
         answer = tools.kalagh_send("Sircon", text="hi")
 
-        assert answer == {"status": "not_found", "candidates": []}
+        assert answer == {"status": "not_found", "candidates": [], "resolved_by": "lookup"}
         assert fleet.sends() == []
 
     def test_case_and_diacritics_are_ignored_through_the_directory(self, fleet, whatsapp):
@@ -845,12 +859,19 @@ class TestFind:
         assert answer["candidates"][0]["tier"] == "exact"
 
     def test_find_reports_each_candidates_tier(self, fleet, whatsapp):
-        whatsapp.chats = [chat("c-1", "Sircon Bay"), chat("c-2", "Sircon Ahmadi"), chat("c-3", "Sirconi")]
+        whatsapp.chats = [
+            chat("c-1", "Sircon Bay"), chat("c-2", "Sircon Ahmadi"), chat("c-3", "Sirconi"),
+            chat("c-4", "Sircon of the Bay"),
+        ]
 
-        answer = tools.kalagh_find("Sircon")
+        word = tools.kalagh_find("Sircon")
+        gapped = tools.kalagh_find("Sircon Bay")
 
-        tiers = {c["id"]: c["tier"] for c in answer["candidates"]}
-        assert tiers == {"c-1": "word", "c-2": "word", "c-3": "partial"}
+        tiers = {c["id"]: c["tier"] for c in word["candidates"]}
+        assert tiers == {"c-1": "word", "c-2": "word", "c-3": "partial", "c-4": "word"}
+        assert gapped["status"] == "found"
+        assert gapped["candidates"][0]["id"] == "c-1"
+        assert kalagh_messaging.match_tier("sircon bay", "Sircon of the Bay").label == "gapped"
 
 
 def message(n: int, **extra) -> dict:
@@ -1094,3 +1115,246 @@ class TestRegistration:
     def test_send_descriptions_say_they_reach_real_people(self):
         assert "SENDS A REAL MESSAGE" in tools.kalagh_send.__doc__
         assert "SENDS REAL FILES" in tools.kalagh_send_media.__doc__
+
+
+CHAT_UUID = "20261011-0932-0c29-7f3a-0000000000b7"
+OTHER_UUID = "20261011-0932-0c29-7f3a-0000000000c8"
+
+
+def stored(name: str, platform: str = "whatsapp"):
+    rows = kalagh_aliases.find(kalagh_messaging.fold(name), platform)
+    return rows[0] if rows else None
+
+
+def lookups(fleet: Fleet) -> list[str]:
+    """Every provider call that is not the send or read itself."""
+    acting = ("/api/kalagh/messages/send", "/api/kalagh/messages/reply", "/api/kalagh/messages/list")
+    return [r.url.path for r in fleet.requests if not r.url.path.startswith(acting)]
+
+
+class TestAliases:
+    def test_a_unique_match_is_remembered_and_reused_without_lookups(self, fleet, whatsapp):
+        whatsapp.chats = [chat("c-1", "Sircon Bay")]
+        tools.kalagh_send("Sircon", text="one")
+        alias = stored("Sircon")
+        assert (alias.chat_id, alias.source.value, alias.kind) == ("c-1", "auto", "person")
+
+        kalagh_messaging.cache.clear()
+        fleet.requests.clear()
+        answer = tools.kalagh_send("sircon", text="two")
+
+        assert answer["resolved_by"] == "alias"
+        assert answer["recipient"]["id"] == "c-1"
+        assert lookups(fleet) == [], "an alias hit must not call the provider for a lookup"
+        assert fleet.body("messages/send")["chatId"] == "c-1"
+
+    def test_an_alias_is_exact_only(self, fleet, whatsapp):
+        whatsapp.chats = [chat("c-1", "Sircon Bay")]
+        tools.kalagh_send("Sircon", text="one")
+        fleet.requests.clear()
+
+        answer = tools.kalagh_send("Sircon Bay", text="two")
+
+        assert answer["resolved_by"] == "lookup"
+
+    def test_an_ambiguous_or_partial_answer_is_not_remembered(self, fleet, whatsapp):
+        whatsapp.chats = [chat("c-1", "Sircon Bay"), chat("c-2", "Sircon Ahmadi")]
+
+        tools.kalagh_send("Sircon", text="hi")
+        tools.kalagh_send("Sirc", text="hi")
+
+        assert kalagh_aliases.listing() == ()
+
+    def test_a_failed_send_is_not_remembered(self, fleet, whatsapp):
+        whatsapp.chats = [chat("c-1", "Sircon")]
+        whatsapp.overrides["messages/send"] = lambda request: httpx.Response(
+            500, json={"success": False, "error": "platform refused", "code": 500}
+        )
+
+        answer = tools.kalagh_send("Sircon", text="hi")
+
+        assert answer["code"] == "http_500"
+        assert stored("Sircon") is None
+
+    def test_remember_as_saves_the_users_choice(self, fleet, whatsapp):
+        whatsapp.chats = [chat(CHAT_UUID, "Mehdi Sircon"), chat("c-2", "Sircon Bay")]
+
+        answer = tools.kalagh_send(CHAT_UUID, text="hi", remember_as="Sircon")
+
+        assert answer["resolved_by"] == "id"
+        alias = stored("Sircon")
+        assert (alias.chat_id, alias.source.value, alias.alias_display) == (CHAT_UUID, "user", "Sircon")
+        fleet.requests.clear()
+        again = tools.kalagh_send("Sircon", text="again")
+        assert again["recipient"]["id"] == CHAT_UUID
+        assert again["resolved_by"] == "alias"
+
+    def test_remember_as_on_a_read(self, fleet, whatsapp):
+        whatsapp.chats = [chat(CHAT_UUID, "VI Analytics", kind=GROUP)]
+        whatsapp.overrides["messages/list"] = lambda request: httpx.Response(
+            200, json={"messages": [], "nextCursor": "x"}
+        )
+
+        tools.kalagh_read(CHAT_UUID, remember_as="analytics")
+
+        assert stored("analytics").kind == "group"
+
+    def test_remember_as_cannot_name_a_phone_number(self, fleet, whatsapp):
+        answer = tools.kalagh_send("+989121234567", text="hi", remember_as="Mom")
+
+        assert answer["code"] == "remember_needs_chat"
+        assert fleet.sends() == []
+
+    def test_a_user_alias_replaces_an_auto_one_and_auto_never_replaces_user(self, fleet, whatsapp):
+        whatsapp.chats = [chat("c-auto", "Sircon"), chat(OTHER_UUID, "Sircon Ahmadi")]
+        tools.kalagh_send("Sircon", text="one")
+        assert stored("Sircon").source.value == "auto"
+
+        tools.kalagh_send(OTHER_UUID, text="two", remember_as="Sircon")
+        assert (stored("Sircon").chat_id, stored("Sircon").source.value) == (OTHER_UUID, "user")
+
+        recipient = kalagh_messaging.Recipient(
+            name="Sircon", kind=kalagh_messaging.Kind.PERSON,
+            channel=kalagh_messaging.Channel("wa", "ch-wa", "", "whatsapp"),
+            field=kalagh_messaging.Field.CHAT, value="c-auto",
+        )
+        written = kalagh_aliases.save(kalagh_messaging._new_alias(
+            "Sircon", recipient, "whatsapp", kalagh_aliases.Source.AUTO,
+        ))
+        assert written is False
+        assert stored("Sircon").chat_id == OTHER_UUID
+
+    def test_aliases_are_per_platform(self, fleet, whatsapp):
+        telegram = fleet.add("tg", TELEGRAM, TELEGRAM_PERSONAL, "TelegramPersonal")
+        whatsapp.chats = [chat("c-wa", "Sircon")]
+        telegram.chats = [chat("c-tg", "Sircon")]
+        tools.kalagh_send("Sircon", platform="whatsapp", text="hi")
+        tools.kalagh_send("Sircon", platform="telegram", text="hi")
+        fleet.requests.clear()
+
+        on_telegram = tools.kalagh_send("Sircon", platform="telegram", text="hi")
+        unsaid = tools.kalagh_send("Sircon", text="hi")
+
+        assert (stored("Sircon", "whatsapp").chat_id, stored("Sircon", "telegram").chat_id) == ("c-wa", "c-tg")
+        assert on_telegram["resolved_by"] == "alias" and on_telegram["recipient"]["id"] == "c-tg"
+        # Stored for two platforms and none named: no guess, the lookup path decides.
+        assert unsaid["code"] == "platform_required"
+
+    def test_one_stored_platform_needs_no_platform_argument(self, fleet, whatsapp):
+        fleet.add("tg", TELEGRAM, TELEGRAM_PERSONAL, "TelegramPersonal")
+        whatsapp.chats = [chat("c-wa", "Sircon")]
+        tools.kalagh_send("Sircon", platform="whatsapp", text="hi")
+
+        answer = tools.kalagh_send("Sircon", text="hi")
+
+        assert answer["resolved_by"] == "alias"
+        assert answer["platform"] == "whatsapp"
+
+    def test_a_stale_alias_is_deleted_and_the_name_looked_up_again(self, fleet, whatsapp):
+        whatsapp.chats = [chat("c-old", "Sircon")]
+        tools.kalagh_send("Sircon", text="one")
+        whatsapp.chats = [chat("c-new", "Sircon")]
+
+        def send(request):
+            if json.loads(request.content).get("chatId") == "c-old":
+                return httpx.Response(404, json={"success": False, "error": "Chat not found", "code": 404})
+            return httpx.Response(200, json={"message": sent_echo()})
+
+        whatsapp.overrides["messages/send"] = send
+        kalagh_messaging.cache.clear()
+
+        answer = tools.kalagh_send("Sircon", text="two")
+
+        assert answer["status"] == "sent"
+        assert answer["recipient"]["id"] == "c-new"
+        assert answer["resolved_by"] == "lookup"
+        assert "no longer worked" in answer["stale_alias"]
+        assert stored("Sircon").chat_id == "c-new"
+
+    def test_a_stale_alias_with_an_ambiguous_lookup_returns_candidates(self, fleet, whatsapp):
+        whatsapp.chats = [chat("c-old", "Sircon")]
+        tools.kalagh_send("Sircon", text="one")
+        whatsapp.chats = [chat("c-1", "Sircon Bay"), chat("c-2", "Sircon Ahmadi")]
+        whatsapp.overrides["messages/send"] = lambda request: httpx.Response(
+            404, json={"success": False, "error": "Chat not found", "code": 404}
+        )
+        kalagh_messaging.cache.clear()
+
+        answer = tools.kalagh_send("Sircon", text="two")
+
+        assert answer["status"] == "ambiguous"
+        assert "stale_alias" in answer
+        assert stored("Sircon") is None
+
+    def test_a_stale_alias_on_a_read_is_replaced(self, fleet, whatsapp):
+        whatsapp.chats = [chat("g-old", "VI Analytics", kind=GROUP)]
+
+        def listing(request):
+            if json.loads(request.content)["chatId"] == "g-old" and whatsapp.chats[0]["id"] != "g-old":
+                return httpx.Response(404, json={"success": False, "error": "Chat not found", "code": 404})
+            return httpx.Response(200, json={"messages": [message(1)], "nextCursor": "x"})
+
+        whatsapp.overrides["messages/list"] = listing
+        tools.kalagh_read("VI Analytics")
+        whatsapp.chats = [chat("g-new", "VI Analytics", kind=GROUP)]
+        kalagh_messaging.cache.clear()
+
+        answer = tools.kalagh_read("VI Analytics")
+
+        assert answer["chat"]["id"] == "g-new"
+        assert "stale_alias" in answer
+
+    @pytest.mark.parametrize("failure", ["network", "auth"])
+    def test_other_failures_keep_the_alias(self, fleet, whatsapp, failure):
+        whatsapp.chats = [chat("c-1", "Sircon")]
+        tools.kalagh_send("Sircon", text="one")
+
+        def broken(request):
+            if failure == "network":
+                raise httpx.ConnectError("down", request=request)
+            return httpx.Response(401, json={"success": False, "error": "Invalid API key", "code": 401})
+
+        whatsapp.overrides["messages/send"] = broken
+
+        answer = tools.kalagh_send("Sircon", text="two")
+
+        assert answer["code"] in {"unreachable", "http_401"}
+        assert stored("Sircon").chat_id == "c-1"
+
+    def test_aliases_tool_lists_and_forget_removes(self, fleet, whatsapp):
+        whatsapp.chats = [chat("c-1", "Sircon")]
+        tools.kalagh_send("Sircon", text="one")
+
+        listed = tools.kalagh_aliases()
+        removed = tools.kalagh_forget("SIRCON")
+
+        assert listed["aliases"][0]["chat_id"] == "c-1"
+        assert listed["aliases"][0]["source"] == "auto"
+        assert removed == {"removed": 1}
+        assert tools.kalagh_aliases()["count"] == 0
+
+    def test_cli_lists_and_forgets(self, fleet, whatsapp, capsys):
+        whatsapp.chats = [chat("c-1", "Sircon")]
+        tools.kalagh_send("Sircon", text="one")
+
+        kalagh_cli.main(["aliases"])
+        kalagh_cli.main(["forget", "Sircon", "--platform", "whatsapp"])
+
+        out = capsys.readouterr().out
+        assert "Sircon" in out and "chat c-1" in out and "[auto]" in out
+        assert "Forgot 1" in out
+        assert stored("Sircon") is None
+
+
+class TestAliasMigration:
+    def test_an_existing_registry_gains_the_alias_table_and_keeps_its_rows(self):
+        settings.registry_path.unlink(missing_ok=True)
+        with sqlite3.connect(settings.registry_path) as conn:
+            conn.execute("CREATE TABLE app_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+            conn.execute("INSERT INTO app_settings VALUES ('kept', 'yes')")
+
+        assert registry.get_setting("kept") == "yes"
+        with registry.registry_conn() as conn:
+            columns = {row[1] for row in conn.execute("PRAGMA table_info(kalagh_aliases)")}
+        assert {"alias_folded", "platform_group", "chat_id", "contact_id", "source"} <= columns
+        assert kalagh_aliases.listing() == ()

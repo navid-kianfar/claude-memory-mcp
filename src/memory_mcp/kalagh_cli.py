@@ -4,6 +4,8 @@
   memory-mcp kalagh list
   memory-mcp kalagh remove <name>
   memory-mcp kalagh test <name>
+  memory-mcp kalagh aliases [query]
+  memory-mcp kalagh forget <alias> [--platform whatsapp|telegram]
 
 The API key is read from a no-echo prompt, or from stdin with --stdin. There is
 deliberately no option that takes it: argv lands in shell history and is
@@ -19,9 +21,9 @@ import argparse
 import getpass
 import sys
 
-from memory_mcp.providers import kalagh
+from memory_mcp.providers import kalagh, kalagh_messaging
 
-USAGE = "Usage: memory-mcp kalagh [add|list|remove|test]"
+USAGE = "Usage: memory-mcp kalagh [add|list|remove|test|aliases|forget]"
 
 
 def _read_key(name: str, from_stdin: bool) -> str:
@@ -95,6 +97,31 @@ def _test(rest: list[str]) -> None:
         sys.exit(1)
 
 
+def _aliases(rest: list[str]) -> None:
+    query = " ".join(rest).strip() or None
+    listing = kalagh_messaging.aliases(query)
+    if not listing["aliases"]:
+        print("No remembered Kalagh names.")
+        return
+    print(f"{listing['count']} remembered name(s):")
+    for row in listing["aliases"]:
+        target = f"chat {row['chat_id']}" if row["chat_id"] else f"contact {row['contact_id']}"
+        print(
+            f"  {row['alias']:<24} {row['platform']:<9} -> {row['name']} ({row['kind']}, "
+            f"{target}, {row['integration']}) [{row['source']}]"
+        )
+
+
+def _forget(rest: list[str]) -> None:
+    parser = argparse.ArgumentParser(prog="memory-mcp kalagh forget", allow_abbrev=False)
+    parser.add_argument("alias", nargs="+", help="the remembered name, e.g. Sircon")
+    parser.add_argument("--platform", default=None, help="whatsapp or telegram; all when omitted")
+    options = parser.parse_args(rest)
+    alias = " ".join(options.alias)
+    removed = kalagh_messaging.forget_alias(alias, options.platform)
+    print(f"Forgot {removed} remembered name(s) for {alias!r}.")
+
+
 def main(argv: list[str]) -> None:
     command = argv[0] if argv else "list"
     rest = argv[1:]
@@ -108,6 +135,10 @@ def main(argv: list[str]) -> None:
                 _remove(rest)
             case "test":
                 _test(rest)
+            case "aliases":
+                _aliases(rest)
+            case "forget":
+                _forget(rest)
             case "-h" | "--help" | "help":
                 print(USAGE)
             case _:

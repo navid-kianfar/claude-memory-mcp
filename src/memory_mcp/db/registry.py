@@ -125,6 +125,24 @@ CREATE TABLE IF NOT EXISTS session_edits (
     at          TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_session_edits ON session_edits(session_id);
+CREATE TABLE IF NOT EXISTS kalagh_aliases (
+    alias_folded    TEXT NOT NULL,
+    platform_group  TEXT NOT NULL CHECK (platform_group IN ('whatsapp', 'telegram')),
+    alias_display   TEXT NOT NULL,
+    integration     TEXT NOT NULL,
+    channel_id      TEXT NOT NULL,
+    channel_title   TEXT NOT NULL DEFAULT '',
+    platform_name   TEXT NOT NULL DEFAULT '',
+    chat_id         TEXT,
+    contact_id      TEXT,
+    kind            TEXT NOT NULL CHECK (kind IN ('person', 'group')),
+    display_name    TEXT NOT NULL,
+    created_at      TEXT NOT NULL,
+    last_used_at    TEXT NOT NULL,
+    source          TEXT NOT NULL CHECK (source IN ('auto', 'user')),
+    PRIMARY KEY (alias_folded, platform_group),
+    CHECK ((chat_id IS NULL) <> (contact_id IS NULL))
+);
 """
 
 # `project_links` above is the task bridge's routing table.
@@ -155,6 +173,12 @@ CREATE INDEX IF NOT EXISTS idx_session_edits ON session_edits(session_id);
 # extracted only `cwd` and the daemon could not tell which session dispatched an
 # agent or edited a file - so "you have edited five files without handing this
 # to the specialist who owns it" was unsayable.
+#
+# `kalagh_aliases` remembers which chat or contact a name means on a platform
+# ("Sircon" on WhatsApp -> one chat id), so a Kalagh send by name stops asking
+# the provider once the answer is known. It is per user, not per memory
+# project, for the same reason as the ledgers below: it is this machine's
+# address book and must never travel in a snapshot.
 #
 # They are machine-local bookkeeping, not project memory, which is why they live
 # here and not in the per-project DuckDB: nothing in them should travel in the

@@ -144,6 +144,7 @@ def kalagh_send(
     chat_type: str | None = None,
     integration: str | None = None,
     channel: str | None = None,
+    remember_as: str | None = None,
 ) -> dict[str, Any]:
     """SENDS A REAL MESSAGE to a person or group on WhatsApp or Telegram.
 
@@ -154,12 +155,15 @@ def kalagh_send(
 
     Sends only on exactly one clear match. Otherwise nothing is sent and it
     returns {status: "ambiguous"|"not_found", candidates}: ask the user, then
-    call again with to=<candidate id>. Sent: {status, platform, channel,
-    recipient, message_id, at}.
+    call again with to=<candidate id> and remember_as=<the name the user
+    used>, so that name goes straight there next time. Sent: {status,
+    platform, channel, recipient, message_id, at, resolved_by}.
     """
     def run() -> dict[str, Any]:
         message = kalagh_messaging.outgoing(text, location, contact, reply_to)
-        return kalagh_messaging.send(to, message, platform, chat_type, integration, channel)
+        return kalagh_messaging.send(
+            to, message, platform, chat_type, integration, channel, remember_as,
+        )
 
     return _guarded(run)
 
@@ -174,6 +178,7 @@ def kalagh_send_media(
     integration: str | None = None,
     channel: str | None = None,
     confirm_sensitive: bool = False,
+    remember_as: str | None = None,
 ) -> dict[str, Any]:
     """SENDS REAL FILES to a person or group on WhatsApp or Telegram.
 
@@ -189,7 +194,9 @@ def kalagh_send_media(
     """
     def run() -> dict[str, Any]:
         message = kalagh_messaging.media_outgoing(files, caption, as_voice, confirm_sensitive)
-        return kalagh_messaging.send(to, message, platform, chat_type, integration, channel)
+        return kalagh_messaging.send(
+            to, message, platform, chat_type, integration, channel, remember_as,
+        )
 
     return _guarded(run)
 
@@ -202,8 +209,8 @@ def kalagh_find(
     """Find a person or group by name on WhatsApp/Telegram; sends nothing.
 
     Returns {status: "found"|"ambiguous"|"not_found", candidates: [{name,
-    kind, platform, channel, id, tier: exact|word|partial}]}. Only exact or
-    whole-word matches send unasked. Pass a candidate's id as `to`/`chat`.
+    kind, platform, channel, id, tier: exact|word|gapped|partial}]}. Only
+    exact or adjacent whole-word matches send unasked. Pass a candidate's id as `to`/`chat`.
     """
     return _guarded(lambda: kalagh_messaging.find(name, platform, chat_type))
 
@@ -217,6 +224,7 @@ def kalagh_read(
     integration: str | None = None,
     channel: str | None = None,
     before: str | None = None,
+    remember_as: str | None = None,
 ) -> dict[str, Any]:
     """Read a WhatsApp/Telegram chat's latest messages (private content).
 
@@ -224,17 +232,35 @@ def kalagh_read(
     sender: keep only messages from this name. before: a message id or ISO
     time to page further back. Rows run oldest to newest: {id, at, sender,
     type, text | media, reply_to?, reactions?}; media is described, never
-    downloaded. An unclear chat returns candidates and reads nothing.
+    downloaded. An unclear chat returns candidates and reads nothing;
+    remember_as works as in kalagh_send.
     """
     return _guarded(lambda: kalagh_messaging.read(
-        chat, platform, limit, sender, chat_type, integration, channel, before,
+        chat, platform, limit, sender, chat_type, integration, channel, before, remember_as,
     ))
+
+
+def kalagh_aliases(query: str | None = None) -> dict[str, Any]:
+    """List the remembered Kalagh names: which chat or contact each name
+    means per platform, with its ids and source (auto, or user-chosen).
+
+    query: keep the names containing this text.
+    """
+    return _guarded(lambda: kalagh_messaging.aliases(query))
+
+
+def kalagh_forget(alias: str, platform: str | None = None) -> dict[str, Any]:
+    """Forget a remembered Kalagh name, on one platform or on all of them.
+    The next send to that name asks the provider again."""
+    return _guarded(lambda: {"removed": kalagh_messaging.forget_alias(alias, platform)})
 
 
 TOOLS: tuple[tuple[str, Callable[..., dict[str, Any]]], ...] = (
     ("kalagh_integrations", kalagh_integrations),
     ("kalagh_methods", kalagh_methods),
     ("kalagh_call", kalagh_call),
+    ("kalagh_aliases", kalagh_aliases),
+    ("kalagh_forget", kalagh_forget),
 )
 
 CORE_TOOLS: tuple[tuple[str, Callable[..., dict[str, Any]]], ...] = (
@@ -251,6 +277,8 @@ _ANNOTATIONS: dict[str, dict[str, bool]] = {
     "kalagh_integrations": {"readOnlyHint": True, "openWorldHint": True},
     "kalagh_methods": {"readOnlyHint": True, "openWorldHint": False},
     "kalagh_call": {"readOnlyHint": False, "destructiveHint": True, "openWorldHint": True},
+    "kalagh_aliases": {"readOnlyHint": True, "openWorldHint": False},
+    "kalagh_forget": {"readOnlyHint": False, "destructiveHint": True, "openWorldHint": False},
     "kalagh_send": _SENDS,
     "kalagh_send_media": _SENDS,
     "kalagh_find": _READS,

@@ -35,8 +35,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any, TypeVar
 from urllib.parse import unquote, urlparse
 
-from memory_mcp.config import settings
-from memory_mcp.providers import kalagh
+from memory_mcp.providers import kalagh, kalagh_files
 from memory_mcp.providers.kalagh import Integration, KalaghError
 
 # CommunicationPlatformType values (provider-types enums.ts) per platform word.
@@ -114,11 +113,6 @@ _URL_SCHEMES = frozenset({"http", "https"})
 # The provider's outbound guard (PROVIDER-API.md "Outbound addresses") reaches a
 # REST caller as a 500 whose error reads "Outbound request refused: ...".
 _OUTBOUND_REFUSED_MARKERS = re.compile(r"E_OUTBOUND_REFUSED|Outbound request refused", re.IGNORECASE)
-
-# Files that must never leave this machine through a send, whatever the request
-# says: this server's own data (the registry holds the provider keys) and the
-# usual credential folders.
-_PROTECTED_HOME_DIRS: tuple[str, ...] = (".ssh", ".gnupg", ".aws", ".kube", ".docker")
 
 _UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.IGNORECASE)
 _USERNAME = re.compile(r"^@([A-Za-z0-9_]{3,64})$")
@@ -775,28 +769,34 @@ class MediaUrl:
     mime: str | None
 
 
-def _is_protected(path: Path) -> bool:
-    home = Path.home()
-    protected = (settings.data_dir.resolve(),) + tuple(
-        (home / folder).resolve() for folder in _PROTECTED_HOME_DIRS
-    )
-    return any(path == root or path.is_relative_to(root) for root in protected)
-
-
 def _is_url(entry: str) -> bool:
     return "://" in entry
 
 
-def _media_file(raw: str) -> MediaFile:
+def _media_file(raw: str, confirm_sensitive: bool) -> MediaFile:
     expanded = Path(raw).expanduser()
     try:
+        # Symlinks are resolved before any check, so a link cannot reach a
+        # blocked folder under an innocent name.
         path = expanded.resolve(strict=True)
     except (FileNotFoundError, RuntimeError) as exc:
         raise KalaghError("media_not_found", f"no such file: {expanded.name}") from exc
+    if kalagh_files.is_blocked(path):
+        raise KalaghError("media_protected", f"{path.name} is in a protected folder and is never sent")
     if not path.is_file():
         raise KalaghError("media_not_a_file", f"not a regular file: {path.name}")
-    if _is_protected(path):
-        raise KalaghError("media_protected", f"{path.name} is in a protected folder and is never sent")
+    verdict = kalagh_files.classify(path)
+    match verdict.tier:
+        case kalagh_files.FileTier.BLOCKED:
+            raise KalaghError("media_protected", f"{path.name} is in a protected folder and is never sent")
+        case kalagh_files.FileTier.SENSITIVE if not confirm_sensitive:
+            raise KalaghError(
+                "confirm_sensitive_required",
+                f"{path.name} was not sent: {verdict.reason}. Pass confirm_sensitive=true "
+                "only if the user asked, in their own message, to send this file.",
+            )
+        case kalagh_files.FileTier.SENSITIVE | kalagh_files.FileTier.FREE:
+            pass
     guessed, _ = mimetypes.guess_type(path.name)
     return MediaFile(
         path=path,
@@ -819,8 +819,8 @@ def _media_url(raw: str) -> MediaUrl:
     return MediaUrl(url=raw, name=name, mime=mime)
 
 
-def _local_files(entries: Sequence[str]) -> tuple[MediaFile, ...]:
-    files = tuple(_media_file(entry) for entry in entries)
+def _local_files(entries: Sequence[str], confirm_sensitive: bool) -> tuple[MediaFile, ...]:
+    files = tuple(_media_file(entry, confirm_sensitive) for entry in entries)
     total = sum(f.size for f in files)
     if total > MEDIA_UPLOAD_LIMIT_BYTES:
         raise KalaghError(
@@ -941,8 +941,13 @@ def media_outgoing(
     files: str | Sequence[str] | None,
     caption: str | None,
     as_voice: bool,
+    confirm_sensitive: bool = False,
 ) -> Outgoing:
-    """Check a media message: local paths or http(s) URLs, never both."""
+    """Check a media message: local paths or http(s) URLs, never both.
+
+    `confirm_sensitive` lets a local file outside the free tier through (see
+    kalagh_files); it has no effect on URLs, which the provider fetches.
+    """
     raw = (files,) if isinstance(files, str) else tuple(files or ())
     entries = tuple(entry.strip() for entry in raw if isinstance(entry, str) and entry.strip())
     if not entries or len(entries) != len(raw):
@@ -955,7 +960,7 @@ def media_outgoing(
             "mixed_media_kinds", "send local files and URLs in separate calls, not mixed"
         )
     urls = tuple(_media_url(entry) for entry in entries) if url_count else ()
-    local = () if url_count else _local_files(entries)
+    local = () if url_count else _local_files(entries, confirm_sensitive)
     if as_voice:
         mime = urls[0].mime if urls else local[0].mime
         if len(entries) != 1 or not (mime or "").startswith("audio/"):

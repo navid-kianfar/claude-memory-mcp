@@ -457,7 +457,7 @@ class TestMediaFiles:
     @pytest.fixture
     def photo(self, tmp_path) -> Path:
         path = tmp_path / "photo.jpg"
-        path.write_bytes(b"\xff\xd8jpegbytes")
+        path.write_bytes(b"\xff\xd8\xff\xe0jpegbytes")
         return path
 
     def test_one_local_file_goes_as_multipart_with_type_and_caption(self, fleet, whatsapp, photo):
@@ -546,6 +546,142 @@ class TestMediaFiles:
         answer = tools.kalagh_send_media("Sircon", [str(photo)], as_voice=True)
 
         assert answer["code"] == "invalid_voice"
+
+
+PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 16
+FREE_SAMPLES = {
+    "shot.png": PNG,
+    "photo.jpeg": b"\xff\xd8\xff\xe0" + b"\x00" * 8,
+    "anim.gif": b"GIF89a" + b"\x00" * 8,
+    "pic.webp": b"RIFF\x00\x00\x00\x00WEBPVP8 ",
+    "phone.heic": b"\x00\x00\x00\x18ftypheic\x00\x00",
+    "logo.svg": b'<?xml version="1.0"?><svg xmlns="http://www.w3.org/2000/svg"/>',
+    "report.pdf": b"%PDF-1.7\n",
+    "old.doc": b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1" + b"\x00" * 8,
+    "sheet.xlsx": b"PK\x03\x04" + b"\x00" * 8,
+    "data.csv": b"name,amount\nAli,3\n",
+    "notes.md": "# یادداشت\n".encode(),
+    "letter.rtf": b"{\\rtf1 hello}",
+    "song.mp3": b"ID3\x03\x00",
+    "clip.mp4": b"\x00\x00\x00\x18ftypisom\x00\x00",
+    "note.opus": b"OggS\x00",
+    "sound.wav": b"RIFF\x00\x00\x00\x00WAVEfmt ",
+    "movie.mkv": b"\x1a\x45\xdf\xa3\x00",
+    "bundle.zip": b"PK\x03\x04" + b"\x00" * 8,
+    "pack.7z": b"7z\xbc\xaf\x27\x1c\x00",
+    "logs.gz": b"\x1f\x8b\x08\x00",
+    "src.tar": b"\x00" * 257 + b"ustar\x0000",
+}
+
+
+class TestLocalFilePolicy:
+    @pytest.fixture
+    def home(self, tmp_path, monkeypatch) -> Path:
+        home = tmp_path / "home"
+        home.mkdir()
+        monkeypatch.setenv("HOME", str(home))
+        return home
+
+    @pytest.fixture
+    def sircon(self, whatsapp):
+        whatsapp.chats = [chat("c-1", "Sircon")]
+        return whatsapp
+
+    @pytest.mark.parametrize("name", sorted(FREE_SAMPLES))
+    def test_images_documents_media_and_archives_go_freely(self, fleet, sircon, tmp_path, name):
+        path = tmp_path / name
+        path.write_bytes(FREE_SAMPLES[name])
+
+        answer = tools.kalagh_send_media("Sircon", [str(path)])
+
+        assert answer["status"] == "sent", answer
+        assert len(fleet.calls("messages/send-media")) == 1
+
+    @pytest.mark.parametrize(("name", "content"), [
+        ("main.py", b"print('hi')\n"),
+        (".bashrc", b"export PATH=x\n"),
+        ("server.pem", b"-----BEGIN PRIVATE KEY-----\n"),
+        ("api_token.txt", b"abc\n"),
+        ("aws-credentials.csv", b"key,secret\n"),
+    ])
+    def test_other_files_need_confirm_sensitive(self, fleet, sircon, tmp_path, name, content):
+        path = tmp_path / name
+        path.write_bytes(content)
+
+        refused = tools.kalagh_send_media("Sircon", [str(path)])
+
+        assert refused["code"] == "confirm_sensitive_required"
+        assert name in refused["error"]
+        assert fleet.requests == []
+
+    def test_an_extension_that_lies_about_the_content_is_sensitive(self, fleet, sircon, tmp_path):
+        disguised = tmp_path / "holiday.jpg"
+        disguised.write_bytes(b"DB_PASSWORD=hunter2\n")
+
+        answer = tools.kalagh_send_media("Sircon", [str(disguised)])
+
+        assert answer["code"] == "confirm_sensitive_required"
+        assert "does not match its .jpg extension" in answer["error"]
+
+    def test_a_pdf_holding_a_zip_is_sensitive(self, fleet, sircon, tmp_path):
+        disguised = tmp_path / "invoice.pdf"
+        disguised.write_bytes(b"PK\x03\x04" + b"\x00" * 8)
+
+        answer = tools.kalagh_send_media("Sircon", [str(disguised)])
+
+        assert answer["code"] == "confirm_sensitive_required"
+
+    def test_an_env_file_is_refused_without_the_flag_and_sent_with_it(self, fleet, sircon, tmp_path):
+        env = tmp_path / ".env.production"
+        env.write_bytes(b"API_KEY=x\n")
+
+        refused = tools.kalagh_send_media("Sircon", [str(env)])
+        sent = tools.kalagh_send_media("Sircon", [str(env)], confirm_sensitive=True)
+
+        assert refused["code"] == "confirm_sensitive_required"
+        assert "only if the user asked" in refused["error"]
+        assert sent["status"] == "sent"
+        assert b'filename=".env.production"' in fleet.calls("messages/send-media")[0].content
+
+    @pytest.mark.parametrize("folder", [
+        ".ssh", ".gnupg", ".aws", ".kube", ".docker", ".config/gcloud",
+    ])
+    def test_credential_folders_are_never_sent_even_with_the_flag(
+        self, fleet, sircon, home, folder,
+    ):
+        target = home / folder / "photo.png"
+        target.parent.mkdir(parents=True)
+        target.write_bytes(PNG)
+
+        answer = tools.kalagh_send_media("Sircon", [str(target)], confirm_sensitive=True)
+
+        assert answer["code"] == "media_protected"
+        assert fleet.requests == []
+
+    def test_the_data_folder_is_never_sent_even_with_the_flag(self, fleet, sircon):
+        target = settings.data_dir / "export.png"
+        target.write_bytes(PNG)
+
+        answer = tools.kalagh_send_media("Sircon", [str(target)], confirm_sensitive=True)
+
+        assert answer["code"] == "media_protected"
+
+    def test_a_symlink_into_ssh_is_refused(self, fleet, sircon, home, tmp_path):
+        key = home / ".ssh" / "id_ed25519"
+        key.parent.mkdir()
+        key.write_bytes(b"-----BEGIN OPENSSH PRIVATE KEY-----\n")
+        link = tmp_path / "vacation.png"
+        link.symlink_to(key)
+
+        answer = tools.kalagh_send_media("Sircon", [str(link)], confirm_sensitive=True)
+
+        assert answer["code"] == "media_protected"
+        assert fleet.requests == []
+
+    def test_urls_are_not_subject_to_the_file_policy(self, fleet, sircon):
+        answer = tools.kalagh_send_media("Sircon", ["https://cdn.example.com/config.env"])
+
+        assert answer["status"] == "sent"
 
 
 class TestMediaUrls:

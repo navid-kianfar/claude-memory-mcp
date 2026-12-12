@@ -469,6 +469,28 @@ def live_client_session_count(
     return int(row[0]) if row else 0
 
 
+def hook_session_seen_since(slug: str, window_minutes: int) -> bool:
+    """Whether any hook client session touched this project within the window.
+
+    False on any failure, like every reader here: callers use a True answer to
+    send less, so the answer that cannot be confirmed must be the one that
+    sends everything.
+    """
+    if not slug:
+        return False
+    cutoff = (datetime.now(timezone.utc) - timedelta(minutes=window_minutes)).isoformat()
+    try:
+        with registry_conn() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM client_sessions "
+                "WHERE slug = ? AND last_seen >= ? LIMIT 1",
+                (slug, cutoff),
+            ).fetchone()
+    except Exception:  # noqa: BLE001
+        return False
+    return row is not None
+
+
 def client_session(session_id: str) -> dict | None:
     if not session_id:
         return None

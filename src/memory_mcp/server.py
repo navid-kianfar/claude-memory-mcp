@@ -2465,9 +2465,56 @@ def _lead_briefing(answer: dict, slug: str, cwd: str | None) -> None:
         answer["update_notice"] = notice
 
 
+#: How recently a hook must have touched the project for session start to
+#: treat the hook's full rules block as already in the model's context. The
+#: prompt hook fires on the very turn that leads to this call, so a real
+#: session is seconds old here; the margin covers a slow first turn.
+HOOK_RULES_FRESH_MINUTES = 10
+
+_RULES_NOTE = (
+    "The full text of these rules was delivered into your context by the "
+    "Memory MCP hook and every one of them is binding; only ids and titles are "
+    "repeated here. memory_get_rules(project) returns the full text, and "
+    "memory_session_start(full_rules=True) returns it in this response."
+)
+
+
+def _hook_delivered_rules(slug: str, agent: str | None, full_rules: bool) -> bool:
+    """Whether the rules may be sent compact: the default is the full text.
+
+    Compact only for the lead, only when `full_rules` was not asked for, and
+    only right after a hook ran for this project. A dispatched agent never gets the prompt hook's text (the hook
+    fires for the lead's turns only), and a harness without a per-turn hook
+    (OpenCode, Codex) gets its rules from this response alone. The ledger cannot
+    tie the hook's Claude session to this MCP session, so a hook that ran for
+    the same project is the evidence; anything less sends everything.
+    """
+    from memory_mcp.db.registry import hook_session_seen_since
+
+    if full_rules or agent is not None:
+        return False
+    return hook_session_seen_since(slug, HOOK_RULES_FRESH_MINUTES)
+
+
+def _compact_rules(answer: dict) -> None:
+    """Replace the rule objects with ids and titles, and say where the text is.
+
+    Both lists are built before either is written, so a malformed rule leaves
+    the answer full rather than half compact.
+    """
+    mandatory = [{"id": r["id"], "title": r["title"]} for r in answer["mandatory_rules"]]
+    forbidden = [{"id": r["id"], "title": r["title"]} for r in answer["forbidden_rules"]]
+    if not mandatory and not forbidden:
+        return
+    answer["mandatory_rules"] = mandatory
+    answer["forbidden_rules"] = forbidden
+    answer["rules_note"] = _RULES_NOTE
+
+
 @mcp.tool()
 def memory_session_start(
     project: str | None = None, cwd: str | None = None, agent: str | None = None,
+    full_rules: bool = False,
 ) -> dict:
     """Start a session. Loads rules, last summary, sprint goals, recent decisions.
 
@@ -2481,6 +2528,10 @@ def memory_session_start(
     It is what lets the daemon tell a subagent's session from the lead's, which
     several things need and none of them can work out for themselves: subagents
     share the lead's MCP connection, so there is no other signal.
+
+    full_rules: return every rule's full text even when a hook has just
+    delivered it. Otherwise, right after a hook ran for this project, the rules
+    come back as ids and titles with a `rules_note`.
     """
     def _run():
         slug = _resolve_session_project(project, cwd)
@@ -2501,6 +2552,13 @@ def memory_session_start(
             }
         if agent is None:
             _lead_briefing(answer, slug, cwd)
+        try:
+            if _hook_delivered_rules(slug, agent, full_rules):
+                _compact_rules(answer)
+        except Exception:  # noqa: BLE001 - trimming saves tokens; a failure keeps the full rules
+            logging.getLogger(__name__).warning(
+                "memory-mcp: session start kept the full rules for %s", slug, exc_info=True,
+            )
         return answer
     return _safe(_run)
 

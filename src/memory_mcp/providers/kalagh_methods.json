@@ -1,0 +1,807 @@
+{
+ "source": "contracts/openapi/provider-api.json",
+ "api_version": "2.0.0",
+ "methods": [
+  {
+   "method": "channels/aliases",
+   "summary": "The identity pairings this channel observed (e.g. WhatsApp LID ↔ phone JID)",
+   "fields": [
+    "channelId*: string"
+   ]
+  },
+  {
+   "method": "channels/create",
+   "summary": "Create a channel and return its first QR code / state",
+   "fields": [
+    "id: string",
+    "title*: string",
+    "webhookUrl: string",
+    "raiseEvents: boolean",
+    "logWebhook: boolean",
+    "logLevel: number",
+    "syncHistory: boolean",
+    "config: object"
+   ]
+  },
+  {
+   "method": "channels/credentials/patch",
+   "summary": "Deep-merge fields into a channel’s stored credentials",
+   "fields": [
+    "id*: string",
+    "credentials*: object"
+   ]
+  },
+  {
+   "method": "channels/delete",
+   "summary": "Delete a channel and everything that hangs off it",
+   "fields": [
+    "id*: string"
+   ]
+  },
+  {
+   "method": "channels/get",
+   "summary": "One channel by row id or by the connected account id",
+   "fields": [
+    "id: string",
+    "platformId: string"
+   ]
+  },
+  {
+   "method": "channels/list",
+   "summary": "A page of channels",
+   "fields": [
+    "page: number",
+    "limit: number"
+   ]
+  },
+  {
+   "method": "channels/request-qr",
+   "summary": "A fresh login QR code for a channel awaiting pairing",
+   "fields": [
+    "id*: string"
+   ]
+  },
+  {
+   "method": "channels/restart",
+   "summary": "Reconnect the channel’s session, keeping its pairing",
+   "fields": [
+    "id*: string"
+   ]
+  },
+  {
+   "method": "channels/terminate",
+   "summary": "Log the channel out of the platform (pairing is dropped)",
+   "fields": [
+    "id*: string"
+   ]
+  },
+  {
+   "method": "channels/unload",
+   "summary": "Drop the channel’s session from memory without logging out",
+   "fields": [
+    "id*: string"
+   ]
+  },
+  {
+   "method": "channels/update",
+   "summary": "Change a channel’s title, webhook, event and logging settings",
+   "fields": [
+    "id*: string",
+    "title: string",
+    "webhookUrl: string",
+    "raiseEvents: boolean",
+    "syncHistory: boolean",
+    "logWebhook: boolean",
+    "logLevel: number",
+    "config: object",
+    "metadata: object"
+   ]
+  },
+  {
+   "method": "chats/add-participant",
+   "summary": "Add a participant to a chat",
+   "fields": [
+    "channelId*: string",
+    "chatId*: string",
+    "participantId*: string"
+   ]
+  },
+  {
+   "method": "chats/archive",
+   "summary": "Archive a chat",
+   "fields": [
+    "channelId*: string",
+    "chatId*: string"
+   ]
+  },
+  {
+   "method": "chats/create",
+   "summary": "Create a chat (a group, where the platform has them)",
+   "fields": [
+    "channelId*: string",
+    "name*: string",
+    "participants: string[]"
+   ]
+  },
+  {
+   "method": "chats/delete",
+   "summary": "Soft-delete a chat",
+   "fields": [
+    "chatId*: string"
+   ]
+  },
+  {
+   "method": "chats/get",
+   "summary": "One chat by row id, or by platform id within a channel",
+   "fields": [
+    "chatId: string",
+    "channelId: string",
+    "platformId: string"
+   ]
+  },
+  {
+   "method": "chats/get-avatar",
+   "summary": "A chat’s avatar, described; the bytes are served from GET /storage/*",
+   "fields": [
+    "channelId*: string",
+    "chatId*: string"
+   ]
+  },
+  {
+   "method": "chats/get-participants",
+   "summary": "The stored participants of a chat",
+   "fields": [
+    "chatId*: string"
+   ]
+  },
+  {
+   "method": "chats/list",
+   "summary": "A page of a channel’s chats",
+   "fields": [
+    "channelId*: string",
+    "page: number",
+    "limit: number"
+   ]
+  },
+  {
+   "method": "chats/mark-as-read",
+   "summary": "Mark a whole chat as read",
+   "fields": [
+    "channelId*: string",
+    "chatId*: string"
+   ]
+  },
+  {
+   "method": "chats/mute",
+   "summary": "Mute a chat",
+   "fields": [
+    "channelId*: string",
+    "chatId*: string"
+   ]
+  },
+  {
+   "method": "chats/pin",
+   "summary": "Pin a chat",
+   "fields": [
+    "channelId*: string",
+    "chatId*: string"
+   ]
+  },
+  {
+   "method": "chats/remove-participant",
+   "summary": "Remove a participant from a chat",
+   "fields": [
+    "channelId*: string",
+    "chatId*: string",
+    "participantId*: string"
+   ]
+  },
+  {
+   "method": "chats/search",
+   "summary": "Search a channel’s chats by name",
+   "fields": [
+    "channelId*: string",
+    "query*: string",
+    "limit: number"
+   ]
+  },
+  {
+   "method": "chats/sync",
+   "summary": "Import the platform’s chat list for a channel",
+   "fields": [
+    "channelId*: string"
+   ]
+  },
+  {
+   "method": "chats/unarchive",
+   "summary": "Unarchive a chat",
+   "fields": [
+    "channelId*: string",
+    "chatId*: string"
+   ]
+  },
+  {
+   "method": "chats/unmute",
+   "summary": "Unmute a chat",
+   "fields": [
+    "channelId*: string",
+    "chatId*: string"
+   ]
+  },
+  {
+   "method": "chats/unpin",
+   "summary": "Unpin a chat",
+   "fields": [
+    "channelId*: string",
+    "chatId*: string"
+   ]
+  },
+  {
+   "method": "chats/update",
+   "summary": "Rename a chat",
+   "fields": [
+    "channelId*: string",
+    "chatId*: string",
+    "name: string"
+   ]
+  },
+  {
+   "method": "contacts/block",
+   "summary": "Block a contact on the platform",
+   "fields": [
+    "channelId*: string",
+    "contactId*: string"
+   ]
+  },
+  {
+   "method": "contacts/create",
+   "summary": "Create a contact from a name and phone number",
+   "fields": [
+    "channelId*: string",
+    "name*: string",
+    "phone*: string"
+   ]
+  },
+  {
+   "method": "contacts/delete",
+   "summary": "Soft-delete a contact",
+   "fields": [
+    "contactId*: string"
+   ]
+  },
+  {
+   "method": "contacts/get",
+   "summary": "One contact by row id, or by platform id within a channel",
+   "fields": [
+    "contactId: string",
+    "channelId: string",
+    "platformId: string"
+   ]
+  },
+  {
+   "method": "contacts/get-avatar",
+   "summary": "A contact’s avatar, described; the bytes are served from GET /storage/*",
+   "fields": [
+    "channelId*: string",
+    "contactId*: string"
+   ]
+  },
+  {
+   "method": "contacts/list",
+   "summary": "A page of a channel’s contacts",
+   "fields": [
+    "channelId*: string",
+    "page: number",
+    "limit: number"
+   ]
+  },
+  {
+   "method": "contacts/search",
+   "summary": "Search a channel’s contacts by name or number",
+   "fields": [
+    "channelId*: string",
+    "query*: string",
+    "limit: number"
+   ]
+  },
+  {
+   "method": "contacts/sync",
+   "summary": "Import the platform’s address book for a channel",
+   "fields": [
+    "channelId*: string"
+   ]
+  },
+  {
+   "method": "contacts/unblock",
+   "summary": "Unblock a contact on the platform",
+   "fields": [
+    "channelId*: string",
+    "contactId*: string"
+   ]
+  },
+  {
+   "method": "contacts/update",
+   "summary": "Rename a contact in the provider’s own records",
+   "fields": [
+    "channelId*: string",
+    "contactId*: string",
+    "publicName*: string"
+   ]
+  },
+  {
+   "method": "contacts/update-status",
+   "summary": "Store a contact’s status / about text",
+   "fields": [
+    "channelId*: string",
+    "contactId*: string",
+    "status*: string"
+   ]
+  },
+  {
+   "method": "logs/list",
+   "summary": "A page of a channel’s activity log",
+   "fields": [
+    "channelId*: string",
+    "page: number",
+    "pageSize: number",
+    "level: number",
+    "action: string"
+   ]
+  },
+  {
+   "method": "logs/webhooks",
+   "summary": "A page of a channel’s webhook delivery log",
+   "fields": [
+    "channelId*: string",
+    "page: number",
+    "pageSize: number",
+    "status: number",
+    "action: string"
+   ]
+  },
+  {
+   "method": "media/convert-voice",
+   "summary": "Convert audio into a voice message file",
+   "fields": [
+    "file: string",
+    "fileBase64: string",
+    "storagePath: string",
+    "filename: string"
+   ]
+  },
+  {
+   "method": "media/probe",
+   "summary": "Read a media file’s type, size, duration and dimensions",
+   "fields": [
+    "file: string",
+    "fileBase64: string",
+    "storagePath: string",
+    "filename: string"
+   ]
+  },
+  {
+   "method": "media/thumbnail",
+   "summary": "Make a small preview picture of an image or a video",
+   "fields": [
+    "file: string",
+    "fileBase64: string",
+    "storagePath: string",
+    "filename: string",
+    "width: integer"
+   ]
+  },
+  {
+   "method": "media/waveform",
+   "summary": "Measure an audio file’s levels for a voice message",
+   "fields": [
+    "file: string",
+    "fileBase64: string",
+    "storagePath: string",
+    "filename: string"
+   ]
+  },
+  {
+   "method": "messages/attachments",
+   "summary": "A cursor page of a chat’s file-bearing messages",
+   "fields": [
+    "channelId*: string",
+    "chatId*: string",
+    "cursor: string",
+    "limit: number",
+    "types: number[]",
+    "includeDeleted: boolean"
+   ]
+  },
+  {
+   "method": "messages/delete",
+   "summary": "Delete a message for everyone",
+   "fields": [
+    "channelId*: string",
+    "chatId*: string",
+    "messageId*: string"
+   ]
+  },
+  {
+   "method": "messages/download-media",
+   "summary": "Alias of messages/get-media, kept for existing callers",
+   "fields": [
+    "channelId*: string",
+    "chatId*: string",
+    "messageId*: string"
+   ]
+  },
+  {
+   "method": "messages/fetch-history",
+   "summary": "Fetch one page of older history from the platform, on a user’s request",
+   "fields": [
+    "channelId*: string",
+    "chatId*: string",
+    "limit: number"
+   ]
+  },
+  {
+   "method": "messages/forward",
+   "summary": "Forward a message to one or more chats",
+   "fields": [
+    "channelId*: string",
+    "chatId*: string",
+    "messageId*: string",
+    "toChatIds*: string[]"
+   ]
+  },
+  {
+   "method": "messages/get",
+   "summary": "One message by row id, or by platform id within a channel",
+   "fields": [
+    "messageId: string",
+    "channelId: string",
+    "platformId: string"
+   ]
+  },
+  {
+   "method": "messages/get-media",
+   "summary": "Fetch a message’s media into provider storage and describe it",
+   "fields": [
+    "channelId*: string",
+    "chatId*: string",
+    "messageId*: string"
+   ]
+  },
+  {
+   "method": "messages/history",
+   "summary": "A page of stored messages before a given one — never starts a fetch",
+   "fields": [
+    "channelId*: string",
+    "chatId*: string",
+    "messageId: string"
+   ]
+  },
+  {
+   "method": "messages/list",
+   "summary": "A cursor page of a chat’s messages",
+   "fields": [
+    "channelId*: string",
+    "chatId*: string",
+    "cursor: string",
+    "limit: number"
+   ]
+  },
+  {
+   "method": "messages/mark-as-read",
+   "summary": "Mark one message — and the chat up to it — as read",
+   "fields": [
+    "channelId*: string",
+    "chatId*: string",
+    "messageId*: string"
+   ]
+  },
+  {
+   "method": "messages/mark-messages-as-read",
+   "summary": "Alias of messages/mark-as-read, kept for existing callers",
+   "fields": [
+    "channelId*: string",
+    "chatId*: string",
+    "messageId*: string"
+   ]
+  },
+  {
+   "method": "messages/react",
+   "summary": "React to a message with an emoji",
+   "fields": [
+    "channelId*: string",
+    "chatId*: string",
+    "messageId*: string",
+    "emoji*: string"
+   ]
+  },
+  {
+   "method": "messages/remove-reaction",
+   "summary": "Remove a reaction from a message",
+   "fields": [
+    "channelId*: string",
+    "chatId*: string",
+    "messageId*: string",
+    "emoji*: string"
+   ]
+  },
+  {
+   "method": "messages/reply",
+   "summary": "Reply to a message, quoting it",
+   "fields": [
+    "channelId*: string",
+    "chatId*: string",
+    "messageId*: string",
+    "content*: MessageContentDto"
+   ]
+  },
+  {
+   "method": "messages/search",
+   "summary": "Search a channel’s messages, optionally within one chat",
+   "fields": [
+    "channelId*: string",
+    "query*: string",
+    "chatId: string",
+    "limit: number"
+   ]
+  },
+  {
+   "method": "messages/send",
+   "summary": "Send a message carrying a whole MessageContent",
+   "fields": [
+    "channelId*: string",
+    "chatId: string",
+    "contactId: string",
+    "phoneNumber: string",
+    "username: string",
+    "content*: MessageContentDto"
+   ]
+  },
+  {
+   "method": "messages/send-contact",
+   "summary": "Send a contact card (vCard)",
+   "fields": [
+    "channelId*: string",
+    "chatId: string",
+    "contactId: string",
+    "phoneNumber: string",
+    "username: string",
+    "replyToMessageId: string",
+    "metadata: object",
+    "contact*: SendContactCardDto"
+   ]
+  },
+  {
+   "method": "messages/send-event",
+   "summary": "Send a scheduled event",
+   "fields": [
+    "channelId*: string",
+    "chatId: string",
+    "contactId: string",
+    "phoneNumber: string",
+    "username: string",
+    "replyToMessageId: string",
+    "metadata: object",
+    "event*: SendEventBodyDto"
+   ]
+  },
+  {
+   "method": "messages/send-interactive",
+   "summary": "Send quick-reply buttons and/or a structured list",
+   "fields": [
+    "channelId*: string",
+    "chatId: string",
+    "contactId: string",
+    "phoneNumber: string",
+    "username: string",
+    "replyToMessageId: string",
+    "metadata: object",
+    "message: string",
+    "interactive*: any"
+   ]
+  },
+  {
+   "method": "messages/send-location",
+   "summary": "Send a location (or a venue, when name/address are given)",
+   "fields": [
+    "channelId*: string",
+    "chatId: string",
+    "contactId: string",
+    "phoneNumber: string",
+    "username: string",
+    "replyToMessageId: string",
+    "metadata: object",
+    "location*: MessageAttachmentLocationDto"
+   ]
+  },
+  {
+   "method": "messages/send-poll",
+   "summary": "Send a poll — question plus 2..12 options",
+   "fields": [
+    "channelId*: string",
+    "chatId: string",
+    "contactId: string",
+    "phoneNumber: string",
+    "username: string",
+    "replyToMessageId: string",
+    "metadata: object",
+    "poll*: SendPollBodyDto"
+   ]
+  },
+  {
+   "method": "messages/sync",
+   "summary": "Pull a page of a chat’s history from the platform and WAIT for it",
+   "fields": [
+    "channelId*: string",
+    "chatId*: string",
+    "cursor: string",
+    "limit: number"
+   ]
+  },
+  {
+   "method": "messages/sync-chat",
+   "summary": "Alias of messages/sync, kept for existing callers",
+   "fields": [
+    "channelId*: string",
+    "chatId*: string",
+    "cursor: string",
+    "limit: number"
+   ]
+  },
+  {
+   "method": "messages/update",
+   "summary": "Edit a sent message’s text",
+   "fields": [
+    "channelId*: string",
+    "chatId*: string",
+    "messageId*: string",
+    "content*: string"
+   ]
+  }
+ ],
+ "types": {
+  "InteractiveButtonDto": [
+   "id*: string",
+   "title*: string",
+   "url: string",
+   "phoneNumber: string",
+   "callbackData: string"
+  ],
+  "InteractiveContentDto": [
+   "header: string",
+   "body: string",
+   "footer: string",
+   "buttons: InteractiveButtonDto[]",
+   "list: InteractiveListDto",
+   "replyToButtonId: string",
+   "replyToListRowId: string"
+  ],
+  "InteractiveListDto": [
+   "buttonText: string",
+   "sections*: InteractiveListSectionDto[]"
+  ],
+  "InteractiveListRowDto": [
+   "id*: string",
+   "title*: string",
+   "description: string"
+  ],
+  "InteractiveListSectionDto": [
+   "title: string",
+   "rows*: InteractiveListRowDto[]"
+  ],
+  "MessageAttachmentDto": [
+   "filename: string",
+   "title: string",
+   "description: string",
+   "ext: string",
+   "duration: number",
+   "width: number",
+   "height: number",
+   "size: number",
+   "mimetype: string",
+   "waveform: string",
+   "url: string",
+   "fallbackUrl: string",
+   "thumbnailBase64: string",
+   "thumbnailUrl: string",
+   "thumbnailFallbackUrl: string",
+   "type*: number",
+   "location: MessageAttachmentLocationDto",
+   "contact: object",
+   "poll: MessagePollDto",
+   "event: MessageEventDto",
+   "payload: string"
+  ],
+  "MessageAttachmentLocationDto": [
+   "latitude*: number",
+   "longitude*: number",
+   "name: string",
+   "address: string"
+  ],
+  "MessageContentDto": [
+   "type*: number",
+   "message: string",
+   "forwarded: boolean",
+   "edited: boolean",
+   "attachments: MessageAttachmentDto[]",
+   "metadata: object",
+   "interactive: InteractiveContentDto",
+   "presentation: MessagePresentationDto"
+  ],
+  "MessageEventDto": [
+   "name*: string",
+   "description: string",
+   "startAt*: string",
+   "endAt: string",
+   "location: MessageEventLocationDto",
+   "joinLink: string",
+   "isCancelled: boolean",
+   "extraGuestsAllowed: boolean",
+   "responses: MessageEventResponsesDto"
+  ],
+  "MessageEventLocationDto": [
+   "name: string",
+   "address: string",
+   "latitude: number",
+   "longitude: number"
+  ],
+  "MessageEventResponderDto": [
+   "participant*: string",
+   "participantName: string",
+   "response*: string",
+   "at: string"
+  ],
+  "MessageEventResponsesDto": [
+   "going*: number",
+   "notGoing*: number",
+   "maybe*: number",
+   "responders: MessageEventResponderDto[]"
+  ],
+  "MessageLiveLocationDto": [
+   "sequenceNumber: number",
+   "accuracyInMeters: number",
+   "expiresAt: string"
+  ],
+  "MessagePollDto": [
+   "question*: string",
+   "selectableCount*: number",
+   "options*: MessagePollOptionDto[]",
+   "totalVoterCount: number",
+   "isClosed: boolean"
+  ],
+  "MessagePollOptionDto": [
+   "id*: string",
+   "title*: string",
+   "voteCount*: number",
+   "voters: string[]",
+   "voterNames: string[]"
+  ],
+  "MessagePresentationDto": [
+   "videoNote: boolean",
+   "gif: boolean",
+   "liveLocation: MessageLiveLocationDto",
+   "albumId: string"
+  ],
+  "SendContactCardDto": [
+   "displayName*: string",
+   "vcard*: string"
+  ],
+  "SendEventBodyDto": [
+   "name*: string",
+   "description: string",
+   "startAt*: string",
+   "endAt: string",
+   "location: MessageEventLocationDto",
+   "joinLink: string",
+   "isCancelled: boolean",
+   "extraGuestsAllowed: boolean"
+  ],
+  "SendPollBodyDto": [
+   "question*: string",
+   "selectableCount*: number",
+   "options*: SendPollOptionDto[]"
+  ],
+  "SendPollOptionDto": [
+   "title*: string"
+  ]
+ }
+}

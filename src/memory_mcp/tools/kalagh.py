@@ -196,7 +196,8 @@ def kalagh_find(
     """Find a person or group by name on WhatsApp/Telegram; sends nothing.
 
     Returns {status: "found"|"ambiguous"|"not_found", candidates: [{name,
-    kind, platform, channel, id, ...}]}. Pass a candidate's id as `to`/`chat`.
+    kind, platform, channel, id, tier: exact|word|partial}]}. Only exact or
+    whole-word matches send unasked. Pass a candidate's id as `to`/`chat`.
     """
     return _guarded(lambda: kalagh_messaging.find(name, platform, chat_type))
 

@@ -196,7 +196,7 @@ class TestResolutionByName:
             "content": {"type": 1, "message": "hello"},
         }
 
-    def test_two_prefix_matches_send_nothing_and_list_candidates(self, fleet, whatsapp):
+    def test_two_whole_word_matches_send_nothing_and_list_candidates(self, fleet, whatsapp):
         whatsapp.chats = [chat("c-1", "Ali Reza"), chat("c-2", "Ali Karimi")]
 
         answer = tools.kalagh_send("Ali", text="hi")
@@ -205,12 +205,74 @@ class TestResolutionByName:
         assert {c["id"] for c in answer["candidates"]} == {"c-1", "c-2"}
         assert fleet.sends() == []
 
-    def test_an_exact_match_beats_prefix_matches(self, fleet, whatsapp):
+    def test_an_exact_match_beats_whole_word_matches(self, fleet, whatsapp):
         whatsapp.chats = [chat("c-1", "Ali"), chat("c-2", "Ali Karimi")]
 
         answer = tools.kalagh_send("Ali", text="hi")
 
         assert answer["recipient"]["id"] == "c-1"
+
+    def test_one_whole_word_match_sends(self, fleet, whatsapp):
+        # The user's words: contact "Sircon Bay", "send to Sircon" - that is fine.
+        whatsapp.chats = [chat("c-1", "Sircon Bay"), chat("c-2", "Maryam")]
+
+        answer = tools.kalagh_send("Sircon", text="hi")
+
+        assert answer["status"] == "sent"
+        assert answer["recipient"]["id"] == "c-1"
+
+    def test_part_of_a_word_never_sends(self, fleet, whatsapp):
+        # The user's words: "send to Sir" must not reach "Sircon".
+        whatsapp.chats = [chat("c-1", "Sircon Bay")]
+
+        answer = tools.kalagh_send("Sir", text="hi")
+
+        assert answer["status"] == "ambiguous"
+        assert [(c["id"], c["tier"]) for c in answer["candidates"]] == [("c-1", "partial")]
+        assert fleet.sends() == []
+
+    def test_two_people_sharing_a_whole_word_are_both_offered(self, fleet, whatsapp):
+        whatsapp.chats = [chat("c-1", "Sircon Bay"), chat("c-2", "Sircon Ahmadi")]
+
+        answer = tools.kalagh_send("Sircon", text="hi")
+
+        assert answer["status"] == "ambiguous"
+        assert {(c["id"], c["tier"]) for c in answer["candidates"]} == {("c-1", "word"), ("c-2", "word")}
+        assert fleet.sends() == []
+
+    def test_exact_name_wins_over_a_longer_name_with_that_word(self, fleet, whatsapp):
+        whatsapp.chats = [chat("c-bay", "Sircon Bay"), chat("c-exact", "Sircon")]
+
+        answer = tools.kalagh_send("Sircon", text="hi")
+
+        assert answer["recipient"]["id"] == "c-exact"
+
+    def test_a_multi_word_query_matches_whole_words_in_order(self, fleet, whatsapp):
+        whatsapp.chats = [chat("c-1", "Sircon Bay Jr")]
+
+        assert tools.kalagh_send("Sircon Bay", text="hi")["recipient"]["id"] == "c-1"
+        assert tools.kalagh_send("Bay Sircon", text="hi")["status"] == "not_found"
+
+    def test_separators_split_words(self, fleet, whatsapp):
+        whatsapp.chats = [chat("c-1", "sircon_bay-team")]
+
+        answer = tools.kalagh_send("Bay", text="hi")
+
+        assert answer["recipient"]["id"] == "c-1"
+
+    def test_persian_name_matches_across_arabic_and_persian_yeh(self, fleet, whatsapp):
+        # Stored with the Arabic yeh and kaf, typed with the Persian ones.
+        whatsapp.chats = [chat("c-1", "علي كريمي"), chat("c-2", "مریم")]
+
+        word = tools.kalagh_send("علی", text="سلام")
+        exact = tools.kalagh_send("علی کریمی", text="سلام")
+
+        assert word["recipient"]["id"] == "c-1"
+        assert exact["recipient"]["id"] == "c-1"
+
+    def test_arabic_script_letters_keep_their_hamza_and_madda(self):
+        assert kalagh_messaging.fold("آرش") == "آرش"
+        assert kalagh_messaging.fold("آرش") != kalagh_messaging.fold("ارش")
 
     def test_a_substring_only_match_is_not_enough_to_send(self, fleet, whatsapp):
         whatsapp.chats = [chat("c-1", "Natalie")]
@@ -627,7 +689,10 @@ class TestFind:
         answer = tools.kalagh_find("Ali")
 
         assert answer["status"] == "ambiguous"
-        allowed = {"name", "kind", "platform", "platform_name", "integration", "channel", "id", "last_message_at"}
+        allowed = {
+            "name", "kind", "platform", "platform_name", "integration", "channel", "id",
+            "last_message_at", "tier",
+        }
         assert all(set(c) <= allowed for c in answer["candidates"])
         assert len(answer["candidates"]) == kalagh_messaging.MAX_CANDIDATES
         assert _size(answer) < 4000
@@ -641,6 +706,15 @@ class TestFind:
         assert answer["status"] == "found"
         assert answer["candidates"][0]["id"] == "c-1"
         assert answer["candidates"][0]["kind"] == "group"
+        assert answer["candidates"][0]["tier"] == "exact"
+
+    def test_find_reports_each_candidates_tier(self, fleet, whatsapp):
+        whatsapp.chats = [chat("c-1", "Sircon Bay"), chat("c-2", "Sircon Ahmadi"), chat("c-3", "Sirconi")]
+
+        answer = tools.kalagh_find("Sircon")
+
+        tiers = {c["id"]: c["tier"] for c in answer["candidates"]}
+        assert tiers == {"c-1": "word", "c-2": "word", "c-3": "partial"}
 
 
 def message(n: int, **extra) -> dict:

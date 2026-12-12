@@ -126,8 +126,16 @@ _PHONE = re.compile(r"^\+?[0-9][0-9 ().\-]{5,24}$")
 _PHONE_MIN_DIGITS = 7
 _PHONE_MAX_DIGITS = 15
 # Letters that NFKD does not decompose but people type interchangeably:
-# Turkish dotless i, and the Arabic forms of Persian letters.
-_FOLD_TABLE = str.maketrans({"ı": "i", "ي": "ی", "ى": "ی", "ك": "ک", "ة": "ه"})
+# Turkish dotless i, and the Arabic yeh and kaf that Persian writes as ی and ک.
+_FOLD_TABLE = str.maketrans({"ı": "i", "ي": "ی", "ك": "ک"})
+# Arabic-script blocks (Arabic, Supplement, Extended-A, Presentation Forms A
+# and B). Their letters are compared as written: NFKD would split hamza and
+# madda off letters such as آ and أ, and stripping those changes the letter.
+_ARABIC_SCRIPT_RANGES: tuple[tuple[int, int], ...] = (
+    (0x0600, 0x06FF), (0x0750, 0x077F), (0x08A0, 0x08FF), (0xFB50, 0xFDFF), (0xFE70, 0xFEFF),
+)
+# A name splits into words on whitespace and these separators.
+_WORD_SEPARATORS = re.compile(r"[\s\-_.,]+")
 
 
 class Kind(StrEnum):
@@ -137,11 +145,19 @@ class Kind(StrEnum):
 
 
 class Tier(IntEnum):
-    """How well a name matches; only PREFIX and EXACT may send on their own."""
+    """How well a name matches. EXACT and WORD are strong and may send on
+    their own; PARTIAL (a piece of a word, "Sir" in "Sircon") never does."""
 
-    CONTAINS = 1
-    PREFIX = 2
+    PARTIAL = 1
+    WORD = 2
     EXACT = 3
+
+    @property
+    def label(self) -> str:
+        return self.name.lower()
+
+
+STRONG_TIERS = frozenset({Tier.EXACT, Tier.WORD})
 
 
 class Status(StrEnum):
@@ -190,6 +206,7 @@ class Recipient:
     value: str
     platform_ids: frozenset[str] = frozenset()
     last_message_at: str | None = None
+    tier: Tier | None = None
 
     def target(self) -> dict[str, str]:
         return {"channelId": self.channel.id, self.field.value: self.value}
@@ -207,6 +224,8 @@ class Recipient:
             candidate["id"] = self.value
         if self.last_message_at:
             candidate["last_message_at"] = self.last_message_at
+        if self.tier is not None:
+            candidate["tier"] = self.tier.label
         return candidate
 
     def as_summary(self) -> dict[str, Any]:
@@ -307,25 +326,53 @@ def _mapping(value: Any) -> Mapping[str, Any]:
 
 
 
+def _is_arabic_script(ch: str) -> bool:
+    code = ord(ch)
+    return any(low <= code <= high for low, high in _ARABIC_SCRIPT_RANGES)
+
+
+def _fold_char(ch: str) -> str:
+    if _is_arabic_script(ch):
+        return ch
+    decomposed = unicodedata.normalize("NFKD", ch)
+    return "".join(part for part in decomposed if not unicodedata.combining(part))
+
+
 def fold(text: str | None) -> str:
-    """Lower-case, diacritics removed, whitespace collapsed: the form names compare in."""
+    """The form names compare in: case-folded, Latin accents removed, the
+    Arabic yeh and kaf unified with the Persian ones, whitespace collapsed."""
     translated = (text or "").translate(_FOLD_TABLE)
-    decomposed = unicodedata.normalize("NFKD", translated)
-    stripped = "".join(ch for ch in decomposed if not unicodedata.combining(ch))
+    stripped = "".join(_fold_char(ch) for ch in translated)
     return " ".join(stripped.casefold().split())
 
 
+def words(folded: str) -> tuple[str, ...]:
+    return tuple(word for word in _WORD_SEPARATORS.split(folded) if word)
+
+
+def _words_in_order(wanted: Sequence[str], available: Sequence[str]) -> bool:
+    """Every wanted word is a whole word of `available`, in the same order."""
+    remaining = iter(available)
+    return all(word in remaining for word in wanted)
+
+
 def match_tier(query: str, name: str | None) -> Tier | None:
-    """How `name` matches the already-folded `query`, or None."""
-    folded = fold(name)
-    if not folded or not query:
+    """How `name` matches the already-folded `query`, or None.
+
+    EXACT: the same words. WORD: each query word is a whole word of the name,
+    in order ("Sircon" or "Sircon Bay" in "Sircon Bay Jr"). PARTIAL: the query
+    only appears inside a word ("Sir" in "Sircon").
+    """
+    query_words = words(query)
+    name_words = words(fold(name))
+    if not query_words or not name_words:
         return None
-    if folded == query:
+    if query_words == name_words:
         return Tier.EXACT
-    if folded.startswith(query) or f" {query} " in f" {folded} ":
-        return Tier.PREFIX
-    if query in folded:
-        return Tier.CONTAINS
+    if _words_in_order(query_words, name_words):
+        return Tier.WORD
+    if " ".join(query_words) in " ".join(name_words):
+        return Tier.PARTIAL
     return None
 
 
@@ -581,12 +628,12 @@ def _decide(ranked: Sequence[tuple[Tier, Recipient]]) -> Resolution:
         key=lambda pair: (pair[0], pair[1].last_message_at or ""),
         reverse=True,
     )
+    labelled = tuple(replace(recipient, tier=tier) for tier, recipient in ordered)
     best = ordered[0][0]
-    top = tuple(recipient for tier, recipient in ordered if tier == best)
-    candidates = tuple(recipient for _, recipient in ordered[:MAX_CANDIDATES])
-    if best >= Tier.PREFIX and len(top) == 1:
+    top = tuple(recipient for recipient in labelled if recipient.tier == best)
+    if best in STRONG_TIERS and len(top) == 1:
         return Resolution(Status.FOUND, recipient=top[0], candidates=(top[0],))
-    return Resolution(Status.AMBIGUOUS, candidates=candidates)
+    return Resolution(Status.AMBIGUOUS, candidates=labelled[:MAX_CANDIDATES])
 
 
 def _direct(field: Field, value: str, label: str, scope_: Scope) -> Resolution:

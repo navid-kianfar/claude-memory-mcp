@@ -1,11 +1,14 @@
 """MCP tools for Kalagh messaging providers.
 
-Three tools, not one per method, so the schema a harness pays for stays small:
-`kalagh_integrations`, `kalagh_methods` and `kalagh_call`. None of them takes or
-returns an API key; keys are set with `memory-mcp kalagh add` on the command line.
+Two sets. The everyday ones - send, send media, find, read - are CORE: listed
+to every client, addressed by a person's or group's name, and answering with a
+compact summary built here, never the provider's raw JSON. The generic ones -
+`kalagh_integrations`, `kalagh_methods` and `kalagh_call` - are EXTENDED and
+reached through memory_more. None of them takes or returns an API key; keys are
+set with `memory-mcp kalagh add` on the command line.
 
-`register(mcp)` adds them to a FastMCP server; `TOOLS` is the same set as
-(name, function) pairs for a registrar of another shape.
+`register(mcp)` adds the generic set and `register_core(mcp)` the everyday set;
+`TOOLS` and `CORE_TOOLS` are the same as (name, function) pairs.
 """
 
 from __future__ import annotations
@@ -14,7 +17,7 @@ import logging
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
-from memory_mcp.providers import kalagh
+from memory_mcp.providers import kalagh, kalagh_messaging
 
 if TYPE_CHECKING:
     from fastmcp import FastMCP
@@ -83,6 +86,8 @@ def kalagh_call(
     method: str,
     payload: dict[str, Any] | None = None,
     confirm: bool = False,
+    fields: list[str] | None = None,
+    max_bytes: int = kalagh.DEFAULT_MAX_OUTPUT_BYTES,
 ) -> dict[str, Any]:
     """Call one Kalagh provider method: POST <base>/api/kalagh/<method>.
 
@@ -102,16 +107,121 @@ def kalagh_call(
     user agreed: channels/delete, channels/terminate, channels/unload,
     channels/credentials/patch, messages/delete.
 
-    Returns {"data": <provider answer>} or {"error", "code", "status"}.
+    fields: dotted paths to keep, applied per item inside lists, e.g.
+    ["chats.id", "chats.name", "total"]. max_bytes (default 20000): a larger
+    answer is cut to whole list items and marked {truncated, total_items,
+    returned_items}. Base64 file content over 1 KB is always replaced by
+    "<base64 N bytes omitted>".
+
+    Returns {"data": <shaped answer>} or {"error", "code", "status"}.
     Bodies are limited to 100 KB (85 MiB for media/*); timeout 30 s.
     """
     try:
         data = kalagh.call(integration, method, payload, confirm=confirm)
+        return kalagh.shape(data, fields, max_bytes)
     except kalagh.KalaghError as exc:
         return exc.as_dict()
     except Exception as exc:  # noqa: BLE001 - mapped to a safe error result
         return _unexpected(exc)
-    return {"data": data}
+
+
+def _guarded(run: Callable[[], dict[str, Any]]) -> dict[str, Any]:
+    try:
+        return run()
+    except kalagh.KalaghError as exc:
+        return exc.as_dict()
+    except Exception as exc:  # noqa: BLE001 - mapped to a safe error result
+        return _unexpected(exc)
+
+
+def kalagh_send(
+    to: str,
+    platform: str | None = None,
+    text: str | None = None,
+    location: dict[str, Any] | None = None,
+    contact: dict[str, Any] | None = None,
+    reply_to: str | None = None,
+    chat_type: str | None = None,
+    integration: str | None = None,
+    channel: str | None = None,
+) -> dict[str, Any]:
+    """SENDS A REAL MESSAGE to a person or group on WhatsApp or Telegram.
+
+    to: a name ("Sircon", "VI Analytics"), +phone, @username, or an id from
+    kalagh_find. platform: "whatsapp"|"telegram" (optional when only one is set
+    up). Give ONE of text, location {lat, lng, name?, address?} or contact
+    {name, phone}. reply_to: a message id to quote. chat_type: "person"|"group".
+
+    Sends only on exactly one clear match. Otherwise nothing is sent and it
+    returns {status: "ambiguous"|"not_found", candidates}: ask the user, then
+    call again with to=<candidate id>. Sent: {status, platform, channel,
+    recipient, message_id, at}.
+    """
+    def run() -> dict[str, Any]:
+        message = kalagh_messaging.outgoing(text, location, contact, reply_to)
+        return kalagh_messaging.send(to, message, platform, chat_type, integration, channel)
+
+    return _guarded(run)
+
+
+def kalagh_send_media(
+    to: str,
+    files: list[str],
+    platform: str | None = None,
+    caption: str | None = None,
+    as_voice: bool = False,
+    chat_type: str | None = None,
+    integration: str | None = None,
+    channel: str | None = None,
+) -> dict[str, Any]:
+    """SENDS REAL FILES to a person or group on WhatsApp or Telegram.
+
+    files: local paths, or public http(s) URLs the provider fetches - not
+    both in one call. Image, video, audio or document is taken from the file
+    type; as_voice=true sends one audio file as a voice note. Recipient and
+    results as kalagh_send.
+    """
+    def run() -> dict[str, Any]:
+        message = kalagh_messaging.media_outgoing(files, caption, as_voice)
+        return kalagh_messaging.send(to, message, platform, chat_type, integration, channel)
+
+    return _guarded(run)
+
+
+def kalagh_find(
+    name: str,
+    platform: str | None = None,
+    chat_type: str | None = None,
+) -> dict[str, Any]:
+    """Find a person or group by name on WhatsApp/Telegram; sends nothing.
+
+    Returns {status: "found"|"ambiguous"|"not_found", candidates: [{name,
+    kind, platform, channel, id, ...}]}. Pass a candidate's id as `to`/`chat`.
+    """
+    return _guarded(lambda: kalagh_messaging.find(name, platform, chat_type))
+
+
+def kalagh_read(
+    chat: str,
+    platform: str | None = None,
+    limit: int = kalagh_messaging.READ_DEFAULT_LIMIT,
+    sender: str | None = None,
+    chat_type: str | None = None,
+    integration: str | None = None,
+    channel: str | None = None,
+    before: str | None = None,
+) -> dict[str, Any]:
+    """Read a WhatsApp/Telegram chat's latest messages (private content).
+
+    chat: a person or group name, or an id from kalagh_find. limit: 1-100.
+    sender: keep only messages from this name. before: a message id or ISO
+    time to page further back. Rows run oldest to newest: {id, at, sender,
+    type, text | media, reply_to?, reactions?}; media is described, never
+    downloaded. An unclear chat returns candidates and reads nothing.
+    """
+    return _guarded(lambda: kalagh_messaging.read(
+        chat, platform, limit, sender, chat_type, integration, channel, before,
+    ))
 
 
 TOOLS: tuple[tuple[str, Callable[..., dict[str, Any]]], ...] = (
@@ -120,14 +230,34 @@ TOOLS: tuple[tuple[str, Callable[..., dict[str, Any]]], ...] = (
     ("kalagh_call", kalagh_call),
 )
 
+CORE_TOOLS: tuple[tuple[str, Callable[..., dict[str, Any]]], ...] = (
+    ("kalagh_send", kalagh_send),
+    ("kalagh_send_media", kalagh_send_media),
+    ("kalagh_find", kalagh_find),
+    ("kalagh_read", kalagh_read),
+)
+
+_SENDS: dict[str, bool] = {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": True}
+_READS: dict[str, bool] = {"readOnlyHint": True, "openWorldHint": True}
+
 _ANNOTATIONS: dict[str, dict[str, bool]] = {
     "kalagh_integrations": {"readOnlyHint": True, "openWorldHint": True},
     "kalagh_methods": {"readOnlyHint": True, "openWorldHint": False},
     "kalagh_call": {"readOnlyHint": False, "destructiveHint": True, "openWorldHint": True},
+    "kalagh_send": _SENDS,
+    "kalagh_send_media": _SENDS,
+    "kalagh_find": _READS,
+    "kalagh_read": _READS,
 }
 
 
 def register(mcp: FastMCP) -> None:
     """Add the Kalagh tools to a FastMCP server (`mcp.tool(fn, name=...)`)."""
     for name, function in TOOLS:
+        mcp.tool(function, name=name, annotations=_ANNOTATIONS[name])
+
+
+def register_core(mcp: FastMCP) -> None:
+    """Add the everyday send/find/read tools to a FastMCP server."""
+    for name, function in CORE_TOOLS:
         mcp.tool(function, name=name, annotations=_ANNOTATIONS[name])

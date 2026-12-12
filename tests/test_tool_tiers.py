@@ -48,7 +48,16 @@ WORKFLOW_TOOLS = frozenset({
     "memory_get_rules", "memory_add_rule",
 })
 
-MAX_LISTED_TOOLS = 25
+# The Kalagh everyday tools are core: "send this to X on WhatsApp" is the common
+# case and must not cost a memory_more round trip.
+KALAGH_CORE_TOOLS = frozenset({
+    "kalagh_send", "kalagh_send_media", "kalagh_find", "kalagh_read",
+})
+KALAGH_EXTENDED_TOOLS = frozenset({
+    "kalagh_integrations", "kalagh_methods", "kalagh_call",
+})
+
+MAX_LISTED_TOOLS = 27
 
 
 async def _names(server) -> frozenset[str]:
@@ -162,3 +171,12 @@ async def test_an_extended_tool_is_not_listed(name):
     listed = await _names(mcp)
 
     assert name not in listed
+
+
+async def test_kalagh_everyday_tools_are_core_and_the_generic_ones_are_not():
+    listed = await _names(mcp)
+    behind_more = await _names(extended)
+
+    assert KALAGH_CORE_TOOLS <= listed
+    assert KALAGH_EXTENDED_TOOLS <= behind_more
+    assert not (KALAGH_EXTENDED_TOOLS & listed)

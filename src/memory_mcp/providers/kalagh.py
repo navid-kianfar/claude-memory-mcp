@@ -26,7 +26,7 @@ import json
 import logging
 import re
 import time
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from functools import cache
@@ -333,6 +333,143 @@ def _safe_error_text(text: str, key: str | None) -> str:
     return redacted[:MAX_ERROR_TEXT]
 
 
+# ---------- shaping an answer ----------
+
+DEFAULT_MAX_OUTPUT_BYTES = 20_000
+MIN_MAX_OUTPUT_BYTES = 1_000
+MAX_MAX_OUTPUT_BYTES = 1_000_000
+MAX_PROJECTION_FIELDS = 64
+# A string this long made only of base64 characters (or a data: URL) is file
+# content - a thumbnail, an avatar - that no caller reads as text.
+BASE64_MIN_CHARS = 1024
+BASE64_MAX_SPACE_RATIO = 100
+_BASE64_BODY = re.compile(r"^(data:[\w.+-]+/[\w.+-]+(;[\w-]+=[\w-]+)*;base64,)?[A-Za-z0-9+/=\s]+$")
+
+
+def strip_base64(value: Any) -> Any:
+    """Replace every long base64 string with a placeholder that names its size."""
+    if isinstance(value, str):
+        # Prose is about one-sixth spaces; base64 has none, at most line breaks.
+        looks_encoded = value.count(" ") * BASE64_MAX_SPACE_RATIO <= len(value)
+        if len(value) >= BASE64_MIN_CHARS and looks_encoded and _BASE64_BODY.fullmatch(value):
+            payload = value.split(",", 1)[-1]
+            return f"<base64 {len(payload) * 3 // 4} bytes omitted>"
+        return value
+    if isinstance(value, list):
+        return [strip_base64(item) for item in value]
+    if isinstance(value, dict):
+        return {key: strip_base64(item) for key, item in value.items()}
+    return value
+
+
+# A projection tree: each key maps to its sub-tree, or to WHOLE for "keep all".
+_WHOLE: dict[str, Any] = {}
+
+
+def _projection_tree(fields: Sequence[str]) -> dict[str, Any]:
+    tree: dict[str, Any] = {}
+    for path in fields:
+        parts = tuple(part for part in path.strip().split(".") if part)
+        if not parts:
+            continue
+        node = tree
+        for part in parts[:-1]:
+            child = node.get(part)
+            if child is _WHOLE:
+                break
+            node = node.setdefault(part, {})
+        else:
+            node[parts[-1]] = _WHOLE
+    return tree
+
+
+def _apply_projection(value: Any, tree: Mapping[str, Any]) -> Any:
+    if tree is _WHOLE:
+        return value
+    if isinstance(value, list):
+        return [_apply_projection(item, tree) for item in value]
+    if isinstance(value, dict):
+        return {
+            key: _apply_projection(value[key], sub)
+            for key, sub in tree.items()
+            if key in value
+        }
+    return value
+
+
+def project(value: Any, fields: Sequence[str] | None) -> Any:
+    """Keep only the dotted paths in `fields`; a list is projected per item."""
+    if not fields:
+        return value
+    if len(fields) > MAX_PROJECTION_FIELDS:
+        raise KalaghError("invalid_fields", f"at most {MAX_PROJECTION_FIELDS} fields")
+    if not all(isinstance(field, str) for field in fields):
+        raise KalaghError("invalid_fields", "fields must be dotted paths such as 'chats.id'")
+    tree = _projection_tree(fields)
+    return _apply_projection(value, tree)
+
+
+def _size(value: Any) -> int:
+    return len(json.dumps(value, ensure_ascii=False, default=str).encode())
+
+
+def _largest_list(value: Any) -> tuple[str | None, list[Any]] | None:
+    """The list to cut: the value itself, or its largest top-level list."""
+    if isinstance(value, list):
+        return None, value
+    if not isinstance(value, dict):
+        return None
+    lists = tuple((key, item) for key, item in value.items() if isinstance(item, list))
+    if not lists:
+        return None
+    return max(lists, key=lambda pair: _size(pair[1]))
+
+
+def _with_items(value: Any, key: str | None, items: list[Any]) -> Any:
+    return items if key is None else {**value, key: items}
+
+
+def fit(value: Any, max_bytes: int) -> dict[str, Any]:
+    """`{"data": value}`, cut to whole list items when it is over `max_bytes`."""
+    if _size(value) <= max_bytes:
+        return {"data": value}
+    found = _largest_list(value)
+    if found is None:
+        return {
+            "data": None,
+            "truncated": True,
+            "note": f"the answer is over {max_bytes} bytes; narrow it with fields=",
+        }
+    key, items = found
+    low, high = 0, len(items)
+    while low < high:
+        middle = (low + high + 1) // 2
+        if _size(_with_items(value, key, items[:middle])) <= max_bytes:
+            low = middle
+        else:
+            high = middle - 1
+    return {
+        "data": _with_items(value, key, items[:low]),
+        "truncated": True,
+        "total_items": len(items),
+        "returned_items": low,
+    }
+
+
+def shape(value: Any, fields: Sequence[str] | None, max_bytes: int) -> dict[str, Any]:
+    """Project, strip file content, then fit the answer to `max_bytes`."""
+    if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or not (
+        MIN_MAX_OUTPUT_BYTES <= max_bytes <= MAX_MAX_OUTPUT_BYTES
+    ):
+        raise KalaghError(
+            "invalid_max_bytes",
+            f"max_bytes must be {MIN_MAX_OUTPUT_BYTES}..{MAX_MAX_OUTPUT_BYTES}",
+        )
+    projected = project(value, fields)
+    stripped = strip_base64(projected)
+    return fit(stripped, max_bytes)
+
+
 # ---------- the method catalogue ----------
 
 
@@ -552,35 +689,62 @@ def call(
         )
 
     integration = get_integration(integration_name)
+    return post(integration, spec.method, content=body, content_type="application/json")
+
+
+def post(
+    integration: Integration,
+    method: str,
+    *,
+    content: bytes | None = None,
+    content_type: str | None = None,
+    data: Mapping[str, str] | None = None,
+    files: Sequence[tuple[str, tuple[str, Any, str]]] | None = None,
+) -> Any:
+    """POST one already-validated method and map the answer. Raises KalaghError.
+
+    Either `content` (a JSON body, with its `content_type`) or `data` + `files`
+    (a multipart form, whose boundary httpx sets) is sent. Callers outside this
+    module go through `call` or a dedicated sender that has checked the method.
+    """
     key = _api_key(integration)
-    headers = {API_KEY_HEADER: key, "Content-Type": "application/json"}
+    headers = {API_KEY_HEADER: key}
+    if content_type:
+        headers["Content-Type"] = content_type
     started = time.monotonic()
     try:
         with _client(integration.base_url, CALL_TIMEOUT_SECONDS) as client:
-            response = client.post(f"{API_PREFIX}/{spec.method}", content=body, headers=headers)
+            response = client.post(
+                f"{API_PREFIX}/{method}",
+                content=content,
+                data=data,
+                files=files,
+                headers=headers,
+            )
     except httpx.TimeoutException as exc:
         raise KalaghError(
-            "timeout", f"{spec.method} timed out after {CALL_TIMEOUT_SECONDS:.0f}s"
+            "timeout", f"{method} timed out after {CALL_TIMEOUT_SECONDS:.0f}s"
         ) from exc
     except httpx.HTTPError as exc:
         raise KalaghError(
-            "unreachable", f"{spec.method} failed: {type(exc).__name__}"
+            "unreachable", f"{method} failed: {type(exc).__name__}"
         ) from exc
     elapsed_ms = int((time.monotonic() - started) * 1000)
     # Only the integration, the method and the outcome are logged: the payload
     # and the answer carry people's messages and numbers.
     logger.info(
         "kalagh %s %s -> %s in %dms",
-        integration.name, spec.method, response.status_code, elapsed_ms,
+        integration.name, method, response.status_code, elapsed_ms,
     )
     if not response.is_success:
         raise _remote_error(response, key)
-    data = _decode_json(response)
-    if isinstance(data, dict) and data.get("success") is False:
-        status = data.get("code") if isinstance(data.get("code"), int) else response.status_code
-        message = data.get("error") if isinstance(data.get("error"), str) else "the provider refused"
+    answer = _decode_json(response)
+    if isinstance(answer, dict) and answer.get("success") is False:
+        status = answer.get("code") if isinstance(answer.get("code"), int) else response.status_code
+        error = answer.get("error")
+        message = error if isinstance(error, str) else "the provider refused"
         raise KalaghError(f"http_{status}", _safe_error_text(message, key), status)
-    return data
+    return answer
 
 
 def describe(integration: Integration) -> dict[str, Any]:
@@ -588,7 +752,11 @@ def describe(integration: Integration) -> dict[str, Any]:
     key = get_credential(PROVIDER, integration.name)
     view = public_view(integration, key)
     view["health"] = probe(integration, "health")
-    view["info"] = probe(integration, "info")
+    info = probe(integration, "info")
+    view["info"] = info
+    data = info.get("data") if info.get("ok") else None
+    name = data.get("platformName") if isinstance(data, dict) else None
+    view["platformName"] = name if isinstance(name, str) else None
     return view
 
 

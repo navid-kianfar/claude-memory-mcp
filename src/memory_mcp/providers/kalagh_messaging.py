@@ -1,0 +1,1292 @@
+"""Send to, find and read people and groups by name across Kalagh integrations.
+
+A person says "send this to Sircon on WhatsApp" or "read the VI Analytics group".
+This module turns that into ids: which integration speaks the platform (its
+public `/info`), which of its channels is Open (`channels/list`), and which chat
+or contact the name means (`chats/search` + `contacts/search`, then a bounded
+`chats/list` directory when the server-side search has no exact hit - the
+provider's search is a case-sensitive SQL LIKE that does not fold diacritics).
+
+The rule that keeps this safe: a send happens only on exactly one strong match.
+Zero matches, several, or a weak (substring-only) match sends nothing and
+returns the candidates, so the caller can ask the person and retry with an id.
+
+Everything goes through `kalagh.call` (the allowlist) except the multipart
+`messages/send-media`, which `kalagh.post` sends directly after the checks here.
+Nothing in this module logs a name, a number or message content.
+"""
+
+from __future__ import annotations
+
+import base64
+import binascii
+import mimetypes
+import re
+import threading
+import time
+import unicodedata
+from collections import OrderedDict
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from contextlib import ExitStack
+from dataclasses import dataclass, replace
+from datetime import datetime
+from enum import IntEnum, StrEnum
+from pathlib import Path, PurePosixPath
+from typing import Any, TypeVar
+from urllib.parse import unquote, urlparse
+
+from memory_mcp.config import settings
+from memory_mcp.providers import kalagh
+from memory_mcp.providers.kalagh import Integration, KalaghError
+
+# CommunicationPlatformType values (provider-types enums.ts) per platform word.
+PLATFORM_CODES: Mapping[str, frozenset[int]] = {
+    "whatsapp": frozenset({2, 3}),   # WhatsappPersonal, WhatsappBusiness
+    "telegram": frozenset({4, 5, 16}),  # TelegramPersonal, TelegramBot, TelegramBusiness
+}
+_PLATFORM_BY_CODE: Mapping[int, str] = {
+    code: name for name, codes in PLATFORM_CODES.items() for code in codes
+}
+# Platforms with no usernames; a username send is refused before any request.
+_NO_USERNAME_PLATFORMS = frozenset({"whatsapp"})
+
+CHANNEL_STATE_OPEN = 6  # ChannelStateType.Open: the only state that can send
+CHAT_TYPE_PRIVATE = 1   # ConversationType: 1 Private, 2 Group, 3 Channel, 4 Community
+CHAT_TYPES_ROOM = frozenset({2, 3, 4})
+
+CACHE_TTL_SECONDS = 300.0
+# A deployment's platform changes only on redeploy, so /info is kept longer.
+INFO_TTL_SECONDS = 600.0
+CACHE_MAX_ENTRIES = 1024
+CHANNELS_PAGE_LIMIT = 100
+SEARCH_LIMIT = 50
+DIRECTORY_PAGE_SIZE = 200
+DIRECTORY_MAX_PAGES = 5
+MAX_CANDIDATES = 10
+MAX_TO_LENGTH = 200
+# A name in a result is a label; a row with a novel-length name is cut to this.
+MAX_NAME_LENGTH = 200
+MAX_URL_LENGTH = 2048
+
+# The deployed provider sits behind nginx, documented as accepting 50 MB bodies
+# (PROVIDER-API.md "Size limits"); the provider itself buffers uploads in memory.
+MEDIA_UPLOAD_LIMIT_BYTES = 50 * 1024 * 1024
+MAX_MEDIA_FILES = 10
+
+READ_DEFAULT_LIMIT = 20
+READ_MAX_LIMIT = 100
+READ_TEXT_LIMIT = 2000
+READ_SNIPPET_LIMIT = 200
+# A time-bounded read pages stored rows only; this caps how far back it walks.
+READ_MAX_SCAN_PAGES = 5
+
+class MessageType(IntEnum):
+    """The MessageType values a send names (PROVIDER-API.md section 6)."""
+
+    TEXT = 1
+    IMAGE = 2
+    AUDIO = 4
+    VOICE = 5
+    VIDEO = 6
+    DOCUMENT = 7
+
+
+_MESSAGE_TYPE_NAMES: Mapping[int, str] = {
+    0: "unknown", 1: "text", 2: "image", 3: "sticker", 4: "audio", 5: "voice",
+    6: "video", 7: "document", 8: "location", 9: "contact", 10: "link",
+    11: "note", 12: "reaction", 13: "payment", 14: "product", 15: "task",
+    16: "call", 17: "poll", 18: "event", 99: "system", 100: "separator",
+}
+# AttachmentType values that are files: 1 Image, 2 Sticker, 3 Audio, 4 Voice, 5 Video, 6 Document.
+_FILE_ATTACHMENT_KINDS: Mapping[int, str] = {
+    1: "image", 2: "sticker", 3: "audio", 4: "voice", 5: "video", 6: "document",
+}
+_VOICE_READY_TYPES = frozenset({"audio/ogg", "audio/opus"})
+# AttachmentType for each MessageType a media send can carry (section 6).
+_ATTACHMENT_TYPE: Mapping[MessageType, int] = {
+    MessageType.IMAGE: 1,
+    MessageType.AUDIO: 3,
+    MessageType.VOICE: 4,
+    MessageType.VIDEO: 5,
+    MessageType.DOCUMENT: 6,
+}
+_URL_SCHEMES = frozenset({"http", "https"})
+# The provider's outbound guard (PROVIDER-API.md "Outbound addresses") reaches a
+# REST caller as a 500 whose error reads "Outbound request refused: ...".
+_OUTBOUND_REFUSED_MARKERS = re.compile(r"E_OUTBOUND_REFUSED|Outbound request refused", re.IGNORECASE)
+
+# Files that must never leave this machine through a send, whatever the request
+# says: this server's own data (the registry holds the provider keys) and the
+# usual credential folders.
+_PROTECTED_HOME_DIRS: tuple[str, ...] = (".ssh", ".gnupg", ".aws", ".kube", ".docker")
+
+_UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.IGNORECASE)
+_USERNAME = re.compile(r"^@([A-Za-z0-9_]{3,64})$")
+_PHONE = re.compile(r"^\+?[0-9][0-9 ().\-]{5,24}$")
+_PHONE_MIN_DIGITS = 7
+_PHONE_MAX_DIGITS = 15
+# Letters that NFKD does not decompose but people type interchangeably:
+# Turkish dotless i, and the Arabic forms of Persian letters.
+_FOLD_TABLE = str.maketrans({"ı": "i", "ي": "ی", "ى": "ی", "ك": "ک", "ة": "ه"})
+
+
+class Kind(StrEnum):
+    PERSON = "person"
+    GROUP = "group"
+    CHANNEL = "channel"
+
+
+class Tier(IntEnum):
+    """How well a name matches; only PREFIX and EXACT may send on their own."""
+
+    CONTAINS = 1
+    PREFIX = 2
+    EXACT = 3
+
+
+class Status(StrEnum):
+    SENT = "sent"
+    FOUND = "found"
+    AMBIGUOUS = "ambiguous"
+    NOT_FOUND = "not_found"
+
+
+class Field(StrEnum):
+    """The targeting field a send names (StructuredSendTarget)."""
+
+    CHAT = "chatId"
+    CONTACT = "contactId"
+    PHONE = "phoneNumber"
+    USERNAME = "username"
+
+
+@dataclass(frozen=True)
+class Platform:
+    """What a deployment's /info says it speaks: the family and the exact name."""
+
+    family: str
+    name: str
+
+
+@dataclass(frozen=True)
+class Channel:
+    integration: str
+    id: str
+    title: str
+    platform: str
+    platform_name: str = ""
+
+    @property
+    def label(self) -> str:
+        return self.title or self.id
+
+
+@dataclass(frozen=True)
+class Recipient:
+    name: str
+    kind: Kind
+    channel: Channel
+    field: Field
+    value: str
+    platform_ids: frozenset[str] = frozenset()
+    last_message_at: str | None = None
+
+    def target(self) -> dict[str, str]:
+        return {"channelId": self.channel.id, self.field.value: self.value}
+
+    def as_candidate(self) -> dict[str, Any]:
+        candidate: dict[str, Any] = {
+            "name": self.name[:MAX_NAME_LENGTH],
+            "kind": self.kind.value,
+            "platform": self.channel.platform,
+            "platform_name": self.channel.platform_name,
+            "integration": self.channel.integration,
+            "channel": self.channel.label[:MAX_NAME_LENGTH],
+        }
+        if self.field in (Field.CHAT, Field.CONTACT):
+            candidate["id"] = self.value
+        if self.last_message_at:
+            candidate["last_message_at"] = self.last_message_at
+        return candidate
+
+    def as_summary(self) -> dict[str, Any]:
+        return {"name": self.name[:MAX_NAME_LENGTH], "kind": self.kind.value, "id": self.value}
+
+
+@dataclass(frozen=True)
+class Scope:
+    """Which channels a request may use, and the integrations left out of it
+    because their public /info could not be read."""
+
+    platform: str
+    channels: tuple[Channel, ...]
+    unreachable: tuple[str, ...] = ()
+
+    def note(self, answer: dict[str, Any]) -> dict[str, Any]:
+        if self.unreachable:
+            answer["unreachable"] = list(self.unreachable)
+        return answer
+
+
+@dataclass(frozen=True)
+class Resolution:
+    status: Status
+    recipient: Recipient | None = None
+    candidates: tuple[Recipient, ...] = ()
+    from_cache: bool = False
+
+    def as_dict(self, scope_: Scope) -> dict[str, Any]:
+        answer = {
+            "status": self.status.value,
+            "candidates": [candidate.as_candidate() for candidate in self.candidates],
+        }
+        return scope_.note(answer)
+
+
+# ---------- the cache ----------
+
+T = TypeVar("T")
+
+
+class TtlCache:
+    """A small, thread-safe, bounded map whose entries expire."""
+
+    def __init__(self, ttl: float, max_entries: int) -> None:
+        self._ttl = ttl
+        self._max = max_entries
+        self._entries: OrderedDict[tuple[Any, ...], tuple[float, Any]] = OrderedDict()
+        self._lock = threading.Lock()
+
+    def get(self, key: tuple[Any, ...]) -> Any | None:
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is None:
+                return None
+            expires, value = entry
+            if expires < time.monotonic():
+                del self._entries[key]
+                return None
+            return value
+
+    def put(self, key: tuple[Any, ...], value: Any, ttl: float | None = None) -> None:
+        lifetime = self._ttl if ttl is None else ttl
+        with self._lock:
+            self._entries[key] = (time.monotonic() + lifetime, value)
+            self._entries.move_to_end(key)
+            while len(self._entries) > self._max:
+                self._entries.popitem(last=False)
+
+    def drop(self, key: tuple[Any, ...]) -> None:
+        with self._lock:
+            self._entries.pop(key, None)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
+
+    def remember(
+        self, key: tuple[Any, ...], load: Callable[[], T], ttl: float | None = None
+    ) -> T:
+        cached = self.get(key)
+        if cached is not None:
+            return cached
+        value = load()
+        self.put(key, value, ttl)
+        return value
+
+
+cache = TtlCache(CACHE_TTL_SECONDS, CACHE_MAX_ENTRIES)
+
+
+# ---------- names ----------
+
+
+def _mapping(value: Any) -> Mapping[str, Any]:
+    """A provider object, or an empty one when the field is missing or malformed."""
+    return value if isinstance(value, dict) else {}
+
+
+
+def fold(text: str | None) -> str:
+    """Lower-case, diacritics removed, whitespace collapsed: the form names compare in."""
+    translated = (text or "").translate(_FOLD_TABLE)
+    decomposed = unicodedata.normalize("NFKD", translated)
+    stripped = "".join(ch for ch in decomposed if not unicodedata.combining(ch))
+    return " ".join(stripped.casefold().split())
+
+
+def match_tier(query: str, name: str | None) -> Tier | None:
+    """How `name` matches the already-folded `query`, or None."""
+    folded = fold(name)
+    if not folded or not query:
+        return None
+    if folded == query:
+        return Tier.EXACT
+    if folded.startswith(query) or f" {query} " in f" {folded} ":
+        return Tier.PREFIX
+    if query in folded:
+        return Tier.CONTAINS
+    return None
+
+
+def _best_tier(query: str, names: Iterable[str | None]) -> Tier | None:
+    tiers = tuple(tier for tier in (match_tier(query, name) for name in names) if tier)
+    return max(tiers) if tiers else None
+
+
+# ---------- platforms and channels ----------
+
+
+def normalize_platform(platform: str | None) -> str | None:
+    if platform is None or not platform.strip():
+        return None
+    word = platform.strip().lower()
+    if word not in PLATFORM_CODES:
+        raise KalaghError(
+            "invalid_platform",
+            f"platform must be one of: {', '.join(sorted(PLATFORM_CODES))}",
+        )
+    return word
+
+
+def integration_platform(integration: Integration) -> Platform | None:
+    """The platform a deployment speaks, from its public /info (no key sent).
+
+    Never inferred from the integration's name. None when /info cannot be read
+    or names a platform this module does not send to.
+    """
+
+    def load() -> Platform | str:
+        answer = kalagh.probe(integration, "info")
+        data = _mapping(answer.get("data")) if answer.get("ok") else {}
+        code = data.get("platform")
+        family = _PLATFORM_BY_CODE.get(code) if isinstance(code, int) else None
+        if family is None:
+            # Cached as "" so an unreachable host is not probed on every call.
+            return ""
+        name = data.get("platformName")
+        return Platform(family=family, name=name if isinstance(name, str) else "")
+
+    key = ("info", integration.name, integration.base_url)
+    detected = cache.remember(key, load, INFO_TTL_SECONDS)
+    return detected if isinstance(detected, Platform) else None
+
+
+def _open_channels(integration: Integration, platform: Platform) -> tuple[Channel, ...]:
+    def load() -> tuple[Channel, ...]:
+        answer = kalagh.call(
+            integration.name, "channels/list", {"page": 1, "limit": CHANNELS_PAGE_LIMIT}
+        )
+        rows = answer.get("channels", []) if isinstance(answer, dict) else []
+        codes = PLATFORM_CODES[platform.family]
+        return tuple(
+            Channel(
+                integration=integration.name,
+                id=str(row["id"]),
+                title=str(row.get("title") or ""),
+                platform=platform.family,
+                platform_name=platform.name,
+            )
+            for row in rows
+            if isinstance(row, dict)
+            and row.get("id")
+            and row.get("state") == CHANNEL_STATE_OPEN
+            and row.get("platform") in codes
+        )
+
+    return cache.remember(("channels", integration.name, platform.family), load)
+
+
+def _pick_channels(channels: tuple[Channel, ...], channel: str | None) -> tuple[Channel, ...]:
+    if not channel or not channel.strip():
+        return channels
+    wanted = channel.strip()
+    folded = fold(wanted)
+    return tuple(c for c in channels if c.id == wanted or fold(c.title) == folded)
+
+
+def scope(
+    platform: str | None,
+    integration: str | None,
+    channel: str | None,
+) -> Scope:
+    """The Open channels a request may use. Raises KalaghError when there are none."""
+    wanted = normalize_platform(platform)
+    integrations = (
+        (kalagh.get_integration(integration),) if integration else kalagh.list_integrations()
+    )
+    if not integrations:
+        raise KalaghError(
+            "no_integration",
+            "no Kalagh integration is configured; run `memory-mcp kalagh add <name> --url <base>`",
+        )
+    by_platform: dict[str, list[tuple[Integration, Platform]]] = {}
+    unknown: list[str] = []
+    for candidate in integrations:
+        detected = integration_platform(candidate)
+        if detected is None:
+            unknown.append(candidate.name)
+            continue
+        by_platform.setdefault(detected.family, []).append((candidate, detected))
+    chosen = wanted or _only_platform(by_platform, unknown)
+    found = tuple(
+        open_channel
+        for candidate, detected in by_platform.get(chosen, ())
+        for open_channel in _open_channels(candidate, detected)
+    )
+    picked = _pick_channels(found, channel)
+    if not picked:
+        detail = f" (info unreachable: {', '.join(unknown)})" if unknown else ""
+        matching = f" matching {channel!r}" if channel else ""
+        raise KalaghError("no_open_channel", f"no connected {chosen} channel{matching}{detail}")
+    return Scope(platform=chosen, channels=picked, unreachable=tuple(unknown))
+
+
+def _only_platform(
+    by_platform: Mapping[str, Sequence[tuple[Integration, Platform]]], unknown: Sequence[str]
+) -> str:
+    if len(by_platform) == 1:
+        return next(iter(by_platform))
+    if not by_platform:
+        detail = f"; info unreachable: {', '.join(unknown)}" if unknown else ""
+        raise KalaghError("no_open_channel", f"no integration answered /info{detail}")
+    raise KalaghError(
+        "platform_required",
+        f"several platforms are configured ({', '.join(sorted(by_platform))}); pass platform=",
+    )
+
+
+# ---------- recipients ----------
+
+
+def _phone(to: str) -> str | None:
+    if not _PHONE.fullmatch(to):
+        return None
+    digits = re.sub(r"\D", "", to)
+    if not _PHONE_MIN_DIGITS <= len(digits) <= _PHONE_MAX_DIGITS:
+        return None
+    return f"+{digits}" if to.startswith("+") else digits
+
+
+def _chat_kind(row: Mapping[str, Any]) -> Kind:
+    chat_type = row.get("type")
+    if chat_type in CHAT_TYPES_ROOM or row.get("isGroup") is True:
+        return Kind.GROUP
+    return Kind.PERSON
+
+
+def _chat_recipient(row: Mapping[str, Any], channel: Channel) -> Recipient:
+    ids = (row.get("platformId"), row.get("altPlatformId"), row.get("contactPlatformId"))
+    return Recipient(
+        name=str(row.get("name") or ""),
+        kind=_chat_kind(row),
+        channel=channel,
+        field=Field.CHAT,
+        value=str(row["id"]),
+        platform_ids=frozenset(str(i) for i in ids if i),
+        last_message_at=row.get("lastMessageAt"),
+    )
+
+
+def _contact_names(row: Mapping[str, Any]) -> tuple[str | None, ...]:
+    return (row.get("storedName"), row.get("publicName"), row.get("username"))
+
+
+def _contact_recipient(row: Mapping[str, Any], channel: Channel) -> Recipient:
+    names = tuple(name for name in _contact_names(row) if name)
+    ids = (row.get("platformId"), row.get("altPlatformId"))
+    return Recipient(
+        name=str(names[0] if names else row.get("phoneNumber") or ""),
+        kind=Kind.PERSON,
+        channel=channel,
+        field=Field.CONTACT,
+        value=str(row["id"]),
+        platform_ids=frozenset(str(i) for i in ids if i),
+    )
+
+
+def _rows(answer: Any, key: str) -> tuple[Mapping[str, Any], ...]:
+    items = answer.get(key, []) if isinstance(answer, dict) else answer
+    if not isinstance(items, list):
+        return ()
+    return tuple(item for item in items if isinstance(item, dict) and item.get("id"))
+
+
+def _chat_directory(channel: Channel) -> tuple[Mapping[str, Any], ...]:
+    """The channel's chats, newest first, at most DIRECTORY_MAX_PAGES pages."""
+
+    def load() -> tuple[Mapping[str, Any], ...]:
+        collected: list[Mapping[str, Any]] = []
+        for page in range(1, DIRECTORY_MAX_PAGES + 1):
+            answer = kalagh.call(
+                channel.integration,
+                "chats/list",
+                {"channelId": channel.id, "page": page, "limit": DIRECTORY_PAGE_SIZE},
+            )
+            rows = _rows(answer, "chats")
+            collected.extend(rows)
+            total = answer.get("total") if isinstance(answer, dict) else None
+            if len(rows) < DIRECTORY_PAGE_SIZE or (isinstance(total, int) and len(collected) >= total):
+                break
+        return tuple(collected)
+
+    return cache.remember(("directory", channel.integration, channel.id), load)
+
+
+def _ranked_in_channel(
+    channel: Channel, typed: str, query: str
+) -> list[tuple[Tier, Recipient]]:
+    """Chats and contacts in one channel matching the name, chats first."""
+    search_body = {"channelId": channel.id, "query": typed, "limit": SEARCH_LIMIT}
+    chats_answer = kalagh.call(channel.integration, "chats/search", search_body)
+    contacts_answer = kalagh.call(channel.integration, "contacts/search", search_body)
+    chat_rows = list(_rows(chats_answer, "chats"))
+    contact_rows = _rows(contacts_answer, "contacts")
+
+    has_exact = any(match_tier(query, row.get("name")) is Tier.EXACT for row in chat_rows) or any(
+        _best_tier(query, _contact_names(row)) is Tier.EXACT for row in contact_rows
+    )
+    if not has_exact:
+        seen_ids = frozenset(str(row["id"]) for row in chat_rows)
+        directory = _chat_directory(channel)
+        chat_rows.extend(row for row in directory if str(row["id"]) not in seen_ids)
+
+    ranked: list[tuple[Tier, Recipient]] = []
+    covered: set[str] = set()
+    for row in chat_rows:
+        tier = match_tier(query, row.get("name"))
+        if tier is None:
+            continue
+        recipient = _chat_recipient(row, channel)
+        covered.update(recipient.platform_ids)
+        ranked.append((tier, recipient))
+    for row in contact_rows:
+        tier = _best_tier(query, _contact_names(row))
+        if tier is None:
+            continue
+        recipient = _contact_recipient(row, channel)
+        # A person with a chat is reached through that chat; their contact row
+        # would only show up as a second candidate for the same human.
+        if recipient.platform_ids & covered:
+            continue
+        ranked.append((tier, recipient))
+    return ranked
+
+
+def _decide(ranked: Sequence[tuple[Tier, Recipient]]) -> Resolution:
+    if not ranked:
+        return Resolution(Status.NOT_FOUND)
+    ordered = sorted(
+        ranked,
+        key=lambda pair: (pair[0], pair[1].last_message_at or ""),
+        reverse=True,
+    )
+    best = ordered[0][0]
+    top = tuple(recipient for tier, recipient in ordered if tier == best)
+    candidates = tuple(recipient for _, recipient in ordered[:MAX_CANDIDATES])
+    if best >= Tier.PREFIX and len(top) == 1:
+        return Resolution(Status.FOUND, recipient=top[0], candidates=(top[0],))
+    return Resolution(Status.AMBIGUOUS, candidates=candidates)
+
+
+def _direct(field: Field, value: str, label: str, scope_: Scope) -> Resolution:
+    """A phone number or username: no lookup, but the channel must be unambiguous."""
+    recipients = tuple(
+        Recipient(name=label, kind=Kind.PERSON, channel=c, field=field, value=value)
+        for c in scope_.channels
+    )
+    if len(recipients) == 1:
+        return Resolution(Status.FOUND, recipient=recipients[0], candidates=recipients)
+    channel_choices = tuple(replace(r, kind=Kind.CHANNEL, name=r.channel.label) for r in recipients)
+    return Resolution(Status.AMBIGUOUS, candidates=channel_choices)
+
+
+def _by_id(row_id: str, scope_: Scope) -> Resolution:
+    """An exact chat or contact row id, confirmed to live on an allowed channel."""
+    channels = {c.id: c for c in scope_.channels}
+    integrations = tuple(dict.fromkeys(c.integration for c in scope_.channels))
+    for integration in integrations:
+        chat = _get_row(integration, "chats/get", {"chatId": row_id}, "chat")
+        if chat and chat.get("channelId") in channels:
+            recipient = _chat_recipient(chat, channels[chat["channelId"]])
+            return Resolution(Status.FOUND, recipient=recipient, candidates=(recipient,))
+        contact = _get_row(integration, "contacts/get", {"contactId": row_id}, "contact")
+        if contact and contact.get("channelId") in channels:
+            recipient = _contact_recipient(contact, channels[contact["channelId"]])
+            return Resolution(Status.FOUND, recipient=recipient, candidates=(recipient,))
+    return Resolution(Status.NOT_FOUND)
+
+
+def _get_row(integration: str, method: str, body: Mapping[str, Any], key: str) -> Mapping[str, Any] | None:
+    try:
+        answer = kalagh.call(integration, method, body)
+    except KalaghError as exc:
+        if exc.status == 404:
+            return None
+        raise
+    row = answer.get(key) if isinstance(answer, dict) else None
+    return row if isinstance(row, dict) and row.get("id") else None
+
+
+def _check_to(to: str | None) -> str:
+    typed = (to or "").strip()
+    if not typed:
+        raise KalaghError("invalid_recipient", "`to` is empty")
+    if len(typed) > MAX_TO_LENGTH:
+        raise KalaghError("invalid_recipient", f"`to` is longer than {MAX_TO_LENGTH} characters")
+    return typed
+
+
+def _name_cache_key(scope_: Scope, query: str, chat_type: Kind | None) -> tuple[Any, ...]:
+    channel_ids = tuple(c.id for c in scope_.channels)
+    return ("name", scope_.platform, channel_ids, chat_type, query)
+
+
+def _chat_type(chat_type: str | None) -> Kind | None:
+    if chat_type is None or not chat_type.strip():
+        return None
+    word = chat_type.strip().lower()
+    if word == Kind.PERSON.value:
+        return Kind.PERSON
+    if word == Kind.GROUP.value:
+        return Kind.GROUP
+    raise KalaghError("invalid_chat_type", "chat_type must be 'person' or 'group'")
+
+
+def resolve(
+    to: str | None,
+    platform: str | None = None,
+    chat_type: str | None = None,
+    integration: str | None = None,
+    channel: str | None = None,
+    use_cache: bool = True,
+) -> tuple[Scope, Resolution]:
+    """Who `to` means. Sends nothing. Raises KalaghError for a request it cannot serve."""
+    typed = _check_to(to)
+    wanted_kind = _chat_type(chat_type)
+    scope_ = scope(platform, integration, channel)
+
+    username = _USERNAME.fullmatch(typed)
+    if username:
+        if scope_.platform in _NO_USERNAME_PLATFORMS:
+            raise KalaghError(
+                "username_unsupported", f"{scope_.platform} has no usernames; use a name or number"
+            )
+        return scope_, _direct(Field.USERNAME, username.group(1), typed, scope_)
+    phone = _phone(typed)
+    if phone:
+        return scope_, _direct(Field.PHONE, phone, typed, scope_)
+    if _UUID.fullmatch(typed):
+        return scope_, _by_id(typed, scope_)
+
+    query = fold(typed)
+    key = _name_cache_key(scope_, query, wanted_kind)
+    if use_cache:
+        cached = cache.get(key)
+        if cached is not None:
+            return scope_, Resolution(
+                Status.FOUND, recipient=cached, candidates=(cached,), from_cache=True
+            )
+    ranked = [
+        pair
+        for c in scope_.channels
+        for pair in _ranked_in_channel(c, typed, query)
+        if wanted_kind is None or pair[1].kind is wanted_kind
+    ]
+    resolution = _decide(ranked)
+    if resolution.recipient is not None:
+        cache.put(key, resolution.recipient)
+    return scope_, resolution
+
+
+def forget(scope_: Scope, to: str, chat_type: str | None, recipient: Recipient) -> None:
+    """Drop what a stale id was resolved from, so the next resolve asks again."""
+    query = fold(to)
+    cache.drop(_name_cache_key(scope_, query, _chat_type(chat_type)))
+    cache.drop(("directory", recipient.channel.integration, recipient.channel.id))
+
+
+# ---------- what is sent ----------
+
+
+@dataclass(frozen=True)
+class MediaFile:
+    """A local file to upload through the multipart route."""
+
+    path: Path
+    name: str
+    mime: str
+    size: int
+
+
+@dataclass(frozen=True)
+class MediaUrl:
+    """A public URL the provider fetches itself and attaches."""
+
+    url: str
+    name: str | None
+    mime: str | None
+
+
+def _is_protected(path: Path) -> bool:
+    home = Path.home()
+    protected = (settings.data_dir.resolve(),) + tuple(
+        (home / folder).resolve() for folder in _PROTECTED_HOME_DIRS
+    )
+    return any(path == root or path.is_relative_to(root) for root in protected)
+
+
+def _is_url(entry: str) -> bool:
+    return "://" in entry
+
+
+def _media_file(raw: str) -> MediaFile:
+    expanded = Path(raw).expanduser()
+    try:
+        path = expanded.resolve(strict=True)
+    except (FileNotFoundError, RuntimeError) as exc:
+        raise KalaghError("media_not_found", f"no such file: {expanded.name}") from exc
+    if not path.is_file():
+        raise KalaghError("media_not_a_file", f"not a regular file: {path.name}")
+    if _is_protected(path):
+        raise KalaghError("media_protected", f"{path.name} is in a protected folder and is never sent")
+    guessed, _ = mimetypes.guess_type(path.name)
+    return MediaFile(
+        path=path,
+        name=path.name,
+        mime=guessed or "application/octet-stream",
+        size=path.stat().st_size,
+    )
+
+
+def _media_url(raw: str) -> MediaUrl:
+    if len(raw) > MAX_URL_LENGTH:
+        raise KalaghError("invalid_url", f"a URL may be at most {MAX_URL_LENGTH} characters")
+    parsed = urlparse(raw)
+    if parsed.scheme not in _URL_SCHEMES or not parsed.hostname:
+        raise KalaghError("invalid_url", "only absolute http(s) URLs can be sent")
+    if parsed.username or parsed.password:
+        raise KalaghError("invalid_url", "a URL must not carry credentials")
+    name = PurePosixPath(unquote(parsed.path)).name or None
+    mime, _ = mimetypes.guess_type(name) if name else (None, None)
+    return MediaUrl(url=raw, name=name, mime=mime)
+
+
+def _local_files(entries: Sequence[str]) -> tuple[MediaFile, ...]:
+    files = tuple(_media_file(entry) for entry in entries)
+    total = sum(f.size for f in files)
+    if total > MEDIA_UPLOAD_LIMIT_BYTES:
+        raise KalaghError(
+            "payload_too_large",
+            f"media is {total} bytes; at most {MEDIA_UPLOAD_LIMIT_BYTES} per message",
+            413,
+        )
+    return files
+
+
+def message_type(mime: str | None, as_voice: bool) -> MessageType:
+    """The MessageType of a file from its MIME type, as the provider derives it."""
+    if as_voice:
+        return MessageType.VOICE
+    major = (mime or "").split("/", 1)[0]
+    match major:
+        case "image":
+            return MessageType.IMAGE
+        case "video":
+            return MessageType.VIDEO
+        case "audio":
+            return MessageType.AUDIO
+        case _:
+            return MessageType.DOCUMENT
+
+
+def location_body(location: Mapping[str, Any]) -> dict[str, Any]:
+    if not isinstance(location, Mapping):
+        raise KalaghError("invalid_location", "location must be {lat, lng, name?, address?}")
+    latitude = location.get("lat", location.get("latitude"))
+    longitude = location.get("lng", location.get("longitude"))
+    numbers = (latitude, longitude)
+    if not all(isinstance(n, int | float) and not isinstance(n, bool) for n in numbers):
+        raise KalaghError("invalid_location", "location needs numeric lat and lng")
+    if not (-90 <= latitude <= 90 and -180 <= longitude <= 180):
+        raise KalaghError("invalid_location", "lat must be within ±90 and lng within ±180")
+    body: dict[str, Any] = {"latitude": latitude, "longitude": longitude}
+    for key in ("name", "address"):
+        value = location.get(key)
+        if isinstance(value, str) and value.strip():
+            body[key] = value.strip()
+    return body
+
+
+def _vcard_text(value: str) -> str:
+    # A vCard is line-based: a newline or control character in a value would
+    # start a property the caller never wrote.
+    cleaned = "".join(ch for ch in value if ch.isprintable())
+    return cleaned.replace("\\", "\\\\").replace(";", "\\;").replace(",", "\\,").strip()
+
+
+def contact_body(contact: Mapping[str, Any]) -> dict[str, str]:
+    if not isinstance(contact, Mapping):
+        raise KalaghError("invalid_contact", "contact must be {name, phone} or {displayName, vcard}")
+    vcard = contact.get("vcard")
+    display = contact.get("displayName") or contact.get("name")
+    if not isinstance(display, str) or not display.strip():
+        raise KalaghError("invalid_contact", "contact needs a name")
+    if isinstance(vcard, str) and vcard.strip():
+        return {"displayName": display.strip(), "vcard": vcard}
+    phone = contact.get("phone")
+    digits = re.sub(r"\D", "", phone) if isinstance(phone, str) else ""
+    if not _PHONE_MIN_DIGITS <= len(digits) <= _PHONE_MAX_DIGITS:
+        raise KalaghError("invalid_contact", "contact needs a phone number or a vcard")
+    name = _vcard_text(display)
+    built = "\n".join((
+        "BEGIN:VCARD",
+        "VERSION:3.0",
+        f"FN:{name}",
+        f"TEL;type=CELL;waid={digits}:+{digits}",
+        "END:VCARD",
+    ))
+    return {"displayName": display.strip(), "vcard": built}
+
+
+@dataclass(frozen=True)
+class Outgoing:
+    """One validated message, ready to address to a resolved recipient."""
+
+    text: str | None = None
+    files: tuple[MediaFile, ...] = ()
+    urls: tuple[MediaUrl, ...] = ()
+    as_voice: bool = False
+    location: Mapping[str, Any] | None = None
+    contact: Mapping[str, str] | None = None
+    reply_to: str | None = None
+
+
+def _clean_text(text: str | None) -> str | None:
+    return text if isinstance(text, str) and text.strip() else None
+
+
+def outgoing(
+    text: str | None,
+    location: Mapping[str, Any] | None,
+    contact: Mapping[str, Any] | None,
+    reply_to: str | None,
+) -> Outgoing:
+    """Check a text, location or contact message before anyone is looked up."""
+    clean_text = _clean_text(text)
+    if location and contact:
+        raise KalaghError("one_kind_per_send", "send a location or a contact - one per call")
+    if (location or contact) and clean_text:
+        raise KalaghError(
+            "one_kind_per_send", "text cannot ride on a location or contact; send it separately"
+        )
+    if not (clean_text or location or contact):
+        raise KalaghError("empty_message", "nothing to send: give text, location or contact")
+    return Outgoing(
+        text=clean_text,
+        location=location_body(location) if location else None,
+        contact=contact_body(contact) if contact else None,
+        reply_to=(reply_to or "").strip() or None,
+    )
+
+
+def media_outgoing(
+    files: str | Sequence[str] | None,
+    caption: str | None,
+    as_voice: bool,
+) -> Outgoing:
+    """Check a media message: local paths or http(s) URLs, never both."""
+    raw = (files,) if isinstance(files, str) else tuple(files or ())
+    entries = tuple(entry.strip() for entry in raw if isinstance(entry, str) and entry.strip())
+    if not entries or len(entries) != len(raw):
+        raise KalaghError("invalid_media", "files must be a list of local paths or http(s) URLs")
+    if len(entries) > MAX_MEDIA_FILES:
+        raise KalaghError("too_many_files", f"at most {MAX_MEDIA_FILES} files per message")
+    url_count = sum(1 for entry in entries if _is_url(entry))
+    if 0 < url_count < len(entries):
+        raise KalaghError(
+            "mixed_media_kinds", "send local files and URLs in separate calls, not mixed"
+        )
+    urls = tuple(_media_url(entry) for entry in entries) if url_count else ()
+    local = () if url_count else _local_files(entries)
+    if as_voice:
+        mime = urls[0].mime if urls else local[0].mime
+        if len(entries) != 1 or not (mime or "").startswith("audio/"):
+            raise KalaghError("invalid_voice", "as_voice needs exactly one audio file")
+    return Outgoing(text=_clean_text(caption), files=local, urls=urls, as_voice=as_voice)
+
+
+def _voice_part(channel: Channel, file: MediaFile) -> tuple[str, bytes, str]:
+    """The file as an Ogg/Opus voice note, converted by the provider when needed."""
+    if file.mime in _VOICE_READY_TYPES:
+        return file.name, file.path.read_bytes(), file.mime
+    encoded = base64.b64encode(file.path.read_bytes()).decode()
+    answer = kalagh.call(
+        channel.integration, "media/convert-voice", {"fileBase64": encoded, "filename": file.name}
+    )
+    if not isinstance(answer, dict) or not isinstance(answer.get("file"), str):
+        raise KalaghError("invalid_response", "media/convert-voice returned no file")
+    try:
+        converted = base64.b64decode(answer["file"], validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise KalaghError("invalid_response", "media/convert-voice returned bad base64") from exc
+    name = str(answer.get("filename") or f"{file.path.stem}.ogg")
+    mime = str(answer.get("mimeType") or "audio/ogg")
+    return name, converted, mime
+
+
+def _send_files(recipient: Recipient, message: Outgoing) -> Any:
+    channel = recipient.channel
+    kind = message_type(message.files[0].mime, message.as_voice)
+    form = {**recipient.target(), "messageType": str(int(kind))}
+    if message.text:
+        form["caption"] = message.text
+    integration = kalagh.get_integration(channel.integration)
+    if message.as_voice:
+        voice = _voice_part(channel, message.files[0])
+        return kalagh.post(integration, "messages/send-media", data=form, files=(("file", voice),))
+    part_name = "file" if len(message.files) == 1 else "files"
+    with ExitStack() as stack:
+        parts = tuple(
+            (part_name, (f.name, stack.enter_context(f.path.open("rb")), f.mime))
+            for f in message.files
+        )
+        return kalagh.post(integration, "messages/send-media", data=form, files=parts)
+
+
+def _url_attachment(item: MediaUrl, as_voice: bool) -> dict[str, Any]:
+    kind = message_type(item.mime, as_voice)
+    attachment: dict[str, Any] = {"type": _ATTACHMENT_TYPE[kind], "url": item.url}
+    if item.mime:
+        attachment["mimetype"] = item.mime
+    if item.name:
+        attachment["filename"] = item.name
+    return attachment
+
+
+def _send_urls(recipient: Recipient, message: Outgoing) -> Any:
+    kind = message_type(message.urls[0].mime, message.as_voice)
+    content: dict[str, Any] = {
+        "type": int(kind),
+        "attachments": [_url_attachment(item, message.as_voice) for item in message.urls],
+    }
+    if message.text:
+        content["message"] = message.text
+    body = {**recipient.target(), "content": content}
+    try:
+        return kalagh.call(recipient.channel.integration, "messages/send", body)
+    except KalaghError as exc:
+        if _OUTBOUND_REFUSED_MARKERS.search(exc.message):
+            raise KalaghError(
+                "url_not_public",
+                "Kalagh only fetches public URLs; pass a local file path instead",
+                exc.status,
+            ) from exc
+        raise
+
+
+def deliver(recipient: Recipient, message: Outgoing) -> Any:
+    """Send one message to one resolved recipient; returns the provider's answer."""
+    integration = recipient.channel.integration
+    if message.reply_to and recipient.field is not Field.CHAT:
+        raise KalaghError("reply_needs_chat", "reply_to needs an existing chat, not a number or contact")
+    reply = {"replyToMessageId": message.reply_to} if message.reply_to else {}
+    if message.files:
+        return _send_files(recipient, message)
+    if message.urls:
+        return _send_urls(recipient, message)
+    if message.location:
+        body = {**recipient.target(), **reply, "location": message.location}
+        return kalagh.call(integration, "messages/send-location", body)
+    if message.contact:
+        body = {**recipient.target(), **reply, "contact": message.contact}
+        return kalagh.call(integration, "messages/send-contact", body)
+    content = {"type": int(MessageType.TEXT), "message": message.text}
+    if message.reply_to:
+        body = {
+            "channelId": recipient.channel.id,
+            "chatId": recipient.value,
+            "messageId": message.reply_to,
+            "content": content,
+        }
+        return kalagh.call(integration, "messages/reply", body)
+    return kalagh.call(integration, "messages/send", {**recipient.target(), "content": content})
+
+
+def _sent_message(answer: Any) -> Mapping[str, Any]:
+    message = answer.get("message") if isinstance(answer, dict) else None
+    return message if isinstance(message, dict) else {}
+
+
+def send(
+    to: str | None,
+    message: Outgoing,
+    platform: str | None = None,
+    chat_type: str | None = None,
+    integration: str | None = None,
+    channel: str | None = None,
+) -> dict[str, Any]:
+    """Resolve and send. Sends only on exactly one strong match.
+
+    The answer is a summary built here; the provider's echo of the message
+    (content, raw platform payload) never leaves this function.
+    """
+    scope_, resolution = resolve(to, platform, chat_type, integration, channel)
+    if resolution.recipient is None:
+        return resolution.as_dict(scope_)
+    recipient = resolution.recipient
+    try:
+        answer = deliver(recipient, message)
+    except KalaghError as exc:
+        if not (resolution.from_cache and exc.status == 404):
+            raise
+        # The cached id went stale (the chat was deleted or re-keyed): resolve
+        # once more from the provider, and send to whatever it says now.
+        forget(scope_, str(to), chat_type, recipient)
+        scope_, resolution = resolve(to, platform, chat_type, integration, channel, use_cache=False)
+        if resolution.recipient is None:
+            return resolution.as_dict(scope_)
+        recipient = resolution.recipient
+        answer = deliver(recipient, message)
+    sent = _sent_message(answer)
+    return scope_.note({
+        "status": Status.SENT.value,
+        "platform": scope_.platform,
+        "channel": recipient.channel.label[:MAX_NAME_LENGTH],
+        "recipient": recipient.as_summary(),
+        "message_id": str(sent["id"]) if sent.get("id") else None,
+        "at": sent.get("createdAt") if isinstance(sent.get("createdAt"), str) else None,
+    })
+
+
+def find(
+    name: str | None,
+    platform: str | None = None,
+    chat_type: str | None = None,
+) -> dict[str, Any]:
+    """The matches for a name, with ids; sends nothing."""
+    scope_, resolution = resolve(name, platform, chat_type)
+    status = Status.FOUND if resolution.recipient else resolution.status
+    return scope_.note({
+        "status": status.value,
+        "platform": scope_.platform,
+        "candidates": [candidate.as_candidate() for candidate in resolution.candidates],
+    })
+
+
+# ---------- reading ----------
+
+
+def _snippet(text: str, limit: int) -> tuple[str, bool]:
+    if len(text) <= limit:
+        return text, False
+    return text[:limit], True
+
+
+def _media_summary(content: Mapping[str, Any]) -> dict[str, Any] | None:
+    attachments = content.get("attachments")
+    if not isinstance(attachments, list):
+        return None
+    files = tuple(
+        a for a in attachments
+        if isinstance(a, dict) and a.get("type") in _FILE_ATTACHMENT_KINDS
+    )
+    if not files:
+        return None
+    first = files[0]
+    summary: dict[str, Any] = {"kind": _FILE_ATTACHMENT_KINDS[first["type"]]}
+    caption = content.get("message")
+    if isinstance(caption, str) and caption:
+        summary["caption"], _ = _snippet(caption, READ_TEXT_LIMIT)
+    if first.get("filename"):
+        summary["file_name"] = first["filename"]
+    if isinstance(first.get("size"), int | float):
+        summary["size"] = first["size"]
+    if len(files) > 1:
+        summary["count"] = len(files)
+    return summary
+
+
+def _reply_summary(quoted: Any) -> dict[str, Any] | None:
+    if not isinstance(quoted, dict):
+        return None
+    content = _mapping(quoted.get("content"))
+    text = content.get("message")
+    snippet, _ = _snippet(text if isinstance(text, str) else "", READ_SNIPPET_LIMIT)
+    # QuotedMessageDto carries the platform id of the quoted message and its
+    # content, but no sender.
+    return {"id": quoted.get("messageId"), "text_snippet": snippet}
+
+
+def _sender(row: Mapping[str, Any], chat: Recipient) -> dict[str, Any]:
+    is_me = row.get("me") is True
+    sender_id = row.get("senderPlatformId") or row.get("contactId") or None
+    name = row.get("senderName")
+    if is_me:
+        name = "me"
+    elif not name and chat.kind is Kind.PERSON:
+        # A one-to-one message carries no sender name; the chat's is the peer's.
+        name = chat.name
+    return {"name": name or None, "id": sender_id, "is_me": is_me}
+
+
+def message_row(row: Mapping[str, Any], chat: Recipient) -> dict[str, Any]:
+    content = _mapping(row.get("content"))
+    type_code = content.get("type", row.get("type"))
+    type_name = _MESSAGE_TYPE_NAMES.get(type_code, "unknown") if isinstance(type_code, int) else "unknown"
+    compact: dict[str, Any] = {
+        "id": row.get("id"),
+        "at": row.get("createdAt"),
+        "sender": _sender(row, chat),
+        "type": type_name,
+    }
+    media = _media_summary(content)
+    if media:
+        compact["media"] = media
+    else:
+        text = content.get("message")
+        if isinstance(text, str) and text:
+            compact["text"], truncated = _snippet(text, READ_TEXT_LIMIT)
+            if truncated:
+                compact["truncated"] = True
+    reply = _reply_summary(row.get("quoted"))
+    if reply:
+        compact["reply_to"] = reply
+    reactions = row.get("reactions")
+    if isinstance(reactions, list) and reactions:
+        compact["reactions"] = [
+            {"emoji": r.get("emoji"), "count": r.get("count")}
+            for r in reactions if isinstance(r, dict)
+        ]
+    return compact
+
+
+def _parse_before(before: str | None) -> tuple[str | None, datetime | None]:
+    """A message row id (a cursor) or an ISO time."""
+    if before is None or not before.strip():
+        return None, None
+    value = before.strip()
+    if _UUID.fullmatch(value):
+        return value, None
+    try:
+        moment = datetime.fromisoformat(value)
+    except ValueError as exc:
+        raise KalaghError("invalid_before", "before must be a message id or an ISO time") from exc
+    return None, moment
+
+
+def _created(row: Mapping[str, Any]) -> datetime | None:
+    raw = row.get("createdAt")
+    if not isinstance(raw, str):
+        return None
+    try:
+        return datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+
+
+def _is_before(row: Mapping[str, Any], moment: datetime) -> bool:
+    created = _created(row)
+    if created is None:
+        return False
+    if created.tzinfo is None or moment.tzinfo is None:
+        return created.replace(tzinfo=None) < moment.replace(tzinfo=None)
+    return created < moment
+
+
+def _list_page(chat: Recipient, limit: int, cursor: str | None) -> Mapping[str, Any]:
+    body: dict[str, Any] = {"channelId": chat.channel.id, "chatId": chat.value, "limit": limit}
+    if cursor:
+        body["cursor"] = cursor
+    answer = kalagh.call(chat.channel.integration, "messages/list", body)
+    return answer if isinstance(answer, dict) else {}
+
+
+def _page_before_time(
+    chat: Recipient, limit: int, moment: datetime
+) -> tuple[list[Mapping[str, Any]], Mapping[str, Any]]:
+    """Stored rows older than `moment`, newest first, walking at most READ_MAX_SCAN_PAGES."""
+    collected: list[Mapping[str, Any]] = []
+    cursor: str | None = None
+    page: Mapping[str, Any] = {}
+    for _ in range(READ_MAX_SCAN_PAGES):
+        page = _list_page(chat, READ_MAX_LIMIT, cursor)
+        rows = _rows(page, "messages")
+        collected.extend(row for row in rows if _is_before(row, moment))
+        cursor = page.get("nextCursor")
+        if len(collected) >= limit or not cursor:
+            break
+    return collected[:limit], {**page, "nextCursor": cursor if len(collected) >= limit else page.get("nextCursor")}
+
+
+def _can_ask_for_history(page: Mapping[str, Any]) -> bool:
+    return (
+        page.get("canFetchHistory") is True
+        and page.get("historyComplete") is not True
+        and page.get("historyLoading") is not True
+    )
+
+
+def read(
+    chat: str | None,
+    platform: str | None = None,
+    limit: int = READ_DEFAULT_LIMIT,
+    sender: str | None = None,
+    chat_type: str | None = None,
+    integration: str | None = None,
+    channel: str | None = None,
+    before: str | None = None,
+) -> dict[str, Any]:
+    """The last `limit` messages of a chat, oldest first. Downloads no media."""
+    if not isinstance(limit, int) or isinstance(limit, bool) or not 1 <= limit <= READ_MAX_LIMIT:
+        raise KalaghError("invalid_limit", f"limit must be 1..{READ_MAX_LIMIT}")
+    cursor, moment = _parse_before(before)
+    scope_, resolution = resolve(chat, platform, chat_type, integration, channel)
+    if resolution.recipient is None:
+        return resolution.as_dict(scope_)
+    target = resolution.recipient
+    if target.field is not Field.CHAT:
+        raise KalaghError("no_chat", f"{target.name or 'this recipient'} has no stored conversation to read")
+
+    history: dict[str, Any] | None = None
+    if moment is not None:
+        rows, page = _page_before_time(target, limit, moment)
+    else:
+        page = _list_page(target, limit, cursor)
+        rows = list(_rows(page, "messages"))
+        if len(rows) < limit and not page.get("nextCursor") and _can_ask_for_history(page):
+            # The store holds fewer than asked: ask the platform for ONE older
+            # page (it answers asynchronously), then read the store once more.
+            started = kalagh.call(
+                target.channel.integration,
+                "messages/fetch-history",
+                {"channelId": target.channel.id, "chatId": target.value, "limit": limit},
+            )
+            page = _list_page(target, limit, cursor)
+            rows = list(_rows(page, "messages"))
+            history = {
+                "requested": True,
+                "running": isinstance(started, dict) and started.get("running") is True,
+                "note": "older messages arrive in the background; read again in a minute",
+            }
+
+    oldest_first = sorted(rows, key=lambda row: str(row.get("createdAt") or ""))
+    compact = [message_row(row, target) for row in oldest_first]
+    answer: dict[str, Any] = {
+        "status": "ok",
+        "platform": scope_.platform,
+        "channel": target.channel.label,
+        "chat": target.as_summary(),
+        "fetched": len(compact),
+    }
+    if sender and sender.strip():
+        wanted = fold(sender)
+        compact = [m for m in compact if match_tier(wanted, m["sender"]["name"]) is not None]
+        answer["matched"] = len(compact)
+    answer["messages"] = compact
+    answer["has_older"] = bool(page.get("nextCursor"))
+    if oldest_first:
+        answer["older_before"] = oldest_first[0].get("id")
+    if history:
+        answer["history"] = history
+    return scope_.note(answer)

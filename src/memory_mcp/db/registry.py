@@ -11,8 +11,10 @@ files, so existing installs upgrade without losing anything.
 """
 
 import hashlib
+import os
 import secrets
 import sqlite3
+import stat
 import threading
 import uuid
 from contextlib import contextmanager
@@ -173,10 +175,36 @@ def new_project_uid() -> str:
     return str(uuid.uuid4())
 
 
+# The registry holds every stored credential (the asoode PAT, Kalagh API keys,
+# user token hashes), so only its owner may read it. SQLite creates its journal
+# and WAL files with the database file's permissions, so securing the main file
+# covers them as well.
+REGISTRY_FILE_MODE = 0o600
+_private_paths: set[str] = set()
+
+
+def _ensure_private_file(path: Path) -> None:
+    """Create the file owner-only, or tighten an existing one to owner-only.
+
+    Checked once per path per process: the mode does not drift on its own, and
+    registry_conn is opened on hot paths.
+    """
+    key = str(path)
+    if key in _private_paths:
+        return
+    if not path.exists():
+        descriptor = os.open(key, os.O_CREAT | os.O_WRONLY, REGISTRY_FILE_MODE)
+        os.close(descriptor)
+    if stat.S_IMODE(path.stat().st_mode) != REGISTRY_FILE_MODE:
+        os.chmod(key, REGISTRY_FILE_MODE)
+    _private_paths.add(key)
+
+
 @contextmanager
 def registry_conn():
     """Open the SQLite registry, ensuring schema + legacy migration."""
     settings.ensure_dirs()
+    _ensure_private_file(settings.registry_path)
     conn = sqlite3.connect(str(settings.registry_path), timeout=15)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")

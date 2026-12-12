@@ -191,7 +191,7 @@ class TestKeyNeverLeaks:
     def test_integrations_show_only_the_fingerprint(self, provider, integration):
         answer = tools.kalagh_integrations()
         row = answer["integrations"][0]
-        assert row["key"] == f"{API_KEY[:6]}…{API_KEY[-4:]}"
+        assert row["key"] == f"…{API_KEY[-4:]}"
         assert row["health"]["data"] == {"status": "ok"}
         assert row["info"]["data"]["platformName"] == "WhatsappPersonal"
         assert API_KEY not in _text(answer)
@@ -275,7 +275,7 @@ class TestCli:
         kalagh_cli.main(["add", "wa", "--url", BASE_URL, "--stdin"])
         out = capsys.readouterr().out
         assert API_KEY not in out
-        assert kalagh.stored_key_label("wa") == f"{API_KEY[:6]}…{API_KEY[-4:]}"
+        assert kalagh.stored_key_label("wa") == f"…{API_KEY[-4:]}"
 
     def test_add_prompts_without_echo(self, monkeypatch, capsys):
         prompts: list[str] = []
@@ -372,3 +372,16 @@ class TestMethods:
         assert rows["channels/delete"]["destructive"] is True
         assert rows["messages/send"]["reaches_contacts"] is True
         assert rows["chats/list"]["destructive"] is False
+
+
+class TestKeyHandling:
+    def test_a_short_key_is_refused(self):
+        with pytest.raises(kalagh.KalaghError) as caught:
+            kalagh.validate_api_key("x" * (kalagh.MIN_API_KEY_LENGTH - 1))
+        assert caught.value.code == "invalid_key"
+
+    def test_the_label_shows_only_the_last_four(self):
+        key = "abcdefghij0123456789WXYZ"
+
+        assert kalagh.key_label(key) == "…WXYZ"
+        assert kalagh.redact(f"echo {key}!", key) == "echo <key …WXYZ>!"

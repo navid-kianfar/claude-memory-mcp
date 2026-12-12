@@ -44,7 +44,6 @@ from memory_mcp.db.registry import (
 )
 from memory_mcp.providers.credentials import (
     clear_credential,
-    fingerprint,
     get_credential,
     set_credential,
 )
@@ -70,6 +69,9 @@ MEDIA_GROUP = "media"
 MAX_ERROR_TEXT = 500
 
 MAX_INTEGRATIONS = 200
+# Below this a key is guessable; above it, four characters reveal nothing useful.
+MIN_API_KEY_LENGTH = 20
+KEY_LABEL_SUFFIX = 4
 
 _SETTING_PREFIX = "kalagh:integration:"
 _NAME_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
@@ -212,6 +214,10 @@ def validate_api_key(key: str) -> str:
     candidate = (key or "").strip()
     if not candidate:
         raise KalaghError("invalid_key", "the API key is empty")
+    if len(candidate) < MIN_API_KEY_LENGTH:
+        raise KalaghError(
+            "invalid_key", f"the API key is shorter than {MIN_API_KEY_LENGTH} characters"
+        )
     if any(ch.isspace() for ch in candidate):
         raise KalaghError(
             "invalid_key", "the API key contains whitespace; paste the key alone"
@@ -297,11 +303,14 @@ def _api_key(integration: Integration) -> str:
 
 
 def key_label(key: str | None) -> str | None:
-    """The one form of a key that may be shown: prefix and last four."""
-    fp = fingerprint(key)
-    if not fp:
+    """The one form of a key that may be shown: its last four characters.
+
+    No prefix: on a short key a prefix plus a suffix is most of the key.
+    """
+    candidate = (key or "").strip()
+    if not candidate:
         return None
-    return f"{fp['prefix']}…{fp['last4']}"
+    return f"…{candidate[-KEY_LABEL_SUFFIX:]}"
 
 
 def stored_key_label(name: str) -> str | None:

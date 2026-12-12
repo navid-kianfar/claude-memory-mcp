@@ -139,7 +139,7 @@ CREATE TABLE IF NOT EXISTS kalagh_aliases (
     display_name    TEXT NOT NULL,
     created_at      TEXT NOT NULL,
     last_used_at    TEXT NOT NULL,
-    source          TEXT NOT NULL CHECK (source IN ('auto', 'user')),
+    source          TEXT NOT NULL DEFAULT 'user' CHECK (source IN ('user')),
     PRIMARY KEY (alias_folded, platform_group),
     CHECK ((chat_id IS NULL) <> (contact_id IS NULL))
 );
@@ -174,9 +174,9 @@ CREATE TABLE IF NOT EXISTS kalagh_aliases (
 # agent or edited a file - so "you have edited five files without handing this
 # to the specialist who owns it" was unsayable.
 #
-# `kalagh_aliases` remembers which chat or contact a name means on a platform
-# ("Sircon" on WhatsApp -> one chat id), so a Kalagh send by name stops asking
-# the provider once the answer is known. It is per user, not per memory
+# `kalagh_aliases` remembers which channel and chat or contact a name means on
+# a platform ("Sircon" on WhatsApp -> one chat id), as the user confirmed it,
+# so a Kalagh send by that name needs no lookup and no question again. It is per user, not per memory
 # project, for the same reason as the ledgers below: it is this machine's
 # address book and must never travel in a snapshot.
 #

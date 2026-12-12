@@ -5,10 +5,9 @@ the registry (`kalagh_aliases`) and later sends by that name go straight to the
 stored ids, with no provider lookup at all. An alias matches only on exact
 equality of the folded name and the platform - never a partial match.
 
-Two sources: `auto`, saved after a send or read that resolved by a unique exact
-or whole-word match, and `user`, saved when the caller passes `remember_as`
-after the user picked a candidate. A user alias replaces an auto one; an auto
-alias never replaces a user one.
+Every alias is one the user confirmed: it is saved only when the caller
+passes `remember_as` after the user picked a channel and chat. A later
+confirmation under the same name replaces it.
 """
 
 from __future__ import annotations
@@ -24,7 +23,8 @@ MAX_ALIAS_LENGTH = 200
 
 
 class Source(StrEnum):
-    AUTO = "auto"
+    """Who made the alias. Only the user does; the column keeps room for more."""
+
     USER = "user"
 
 
@@ -106,14 +106,13 @@ class NewAlias:
     contact_id: str | None
     kind: str
     display_name: str
-    source: Source
 
 
-def save(alias: NewAlias) -> bool:
-    """Store an alias. True when it was written; False when an auto alias met a user one."""
+def save(alias: NewAlias) -> None:
+    """Store an alias, replacing one saved earlier under the same name."""
     stamp = now_iso()
     with registry_conn() as conn:
-        cursor = conn.execute(
+        conn.execute(
             f"INSERT INTO kalagh_aliases ({_COLUMNS}) "
             "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
             "ON CONFLICT (alias_folded, platform_group) DO UPDATE SET "
@@ -122,17 +121,14 @@ def save(alias: NewAlias) -> bool:
             "platform_name = excluded.platform_name, chat_id = excluded.chat_id, "
             "contact_id = excluded.contact_id, kind = excluded.kind, "
             "display_name = excluded.display_name, last_used_at = excluded.last_used_at, "
-            "source = excluded.source "
-            # An auto alias never replaces one the user chose.
-            "WHERE excluded.source = 'user' OR kalagh_aliases.source = 'auto'",
+            "source = excluded.source",
             (
                 alias.alias_folded, alias.platform_group, alias.alias_display[:MAX_ALIAS_LENGTH],
                 alias.integration, alias.channel_id, alias.channel_title, alias.platform_name,
                 alias.chat_id, alias.contact_id, alias.kind, alias.display_name,
-                stamp, stamp, alias.source.value,
+                stamp, stamp, Source.USER.value,
             ),
         )
-        return cursor.rowcount > 0
 
 
 def touch(alias_folded: str, platform_group: str) -> None:

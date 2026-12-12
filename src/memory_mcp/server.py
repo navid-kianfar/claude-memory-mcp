@@ -22,8 +22,7 @@ from memory_mcp.db.connection import is_fatal
 from memory_mcp.enforcement import never_started_warning, rules_digest
 from memory_mcp.services.adaptation import adaptation_brief
 from memory_mcp.tool_tiers import extended, extended_tool, register_more
-from memory_mcp.tools.kalagh import register as register_kalagh_tools
-from memory_mcp.tools.kalagh import register_core as register_kalagh_core_tools
+from memory_mcp.tools.kalagh import register_all as register_kalagh_tools
 from memory_mcp.exceptions import MemoryMCPError, MemoryNotFoundError
 from memory_mcp.utils.decomposition import decomposition_hint, format_hint
 from memory_mcp.models import (
@@ -179,9 +178,9 @@ mcp = FastMCP("memory-mcp", instructions=SERVER_INSTRUCTIONS)
 register_more(mcp)
 # Sending to, finding and reading a chat by name is what Kalagh is used for
 # almost every time, so those are core; the generic API surface is rare and sits
-# in the extended tier, reached through memory_more.
-register_kalagh_core_tools(mcp)
-register_kalagh_tools(extended)
+# in the extended tier, reached through memory_more. None of it exists in
+# server mode (see register_all).
+register_kalagh_tools(mcp, extended)
 
 # Server mode: require a valid bearer token on every MCP call. FastMCP wraps the
 # /mcp endpoint in auth middleware when `mcp.auth` is set. In local mode (the

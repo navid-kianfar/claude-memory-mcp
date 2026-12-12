@@ -186,12 +186,11 @@ def register_more(main: FastMCP) -> None:
             call_arguments = arguments or {}
             if name == MORE_TOOL:
                 raise ToolError(f"{MORE_TOOL} cannot run itself.")
-            if name in CORE_TOOLS:
+            server = main if name in CORE_TOOLS else extended
+            try:
                 # A core tool is listed and can be called directly, but a
                 # caller that routed it here still gets its answer.
-                return await _run(main, name, call_arguments)
-            try:
-                return await _run(extended, name, call_arguments)
+                return await _run(server, name, call_arguments)
             except NotFoundError:
                 tools = await _extended_tools()
                 known = tuple(t.name for t in tools) + tuple(sorted(CORE_TOOLS))

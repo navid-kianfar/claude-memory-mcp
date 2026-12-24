@@ -64,6 +64,7 @@ __all__ = [
     "snapshot_db_path",
     "write_snapshot",
     "snapshot_matches",
+    "snapshot_has_news",
     "read_snapshot",
     "merge_snapshots",
     "snapshot_lock",
@@ -492,6 +493,53 @@ def snapshot_matches(
     return _content_key(categories, provenance, tombstones) == _content_key(
         held["categories"], held["provenance"], held["tombstones"],
     )
+
+
+def snapshot_has_news(
+    held: dict,
+    categories: dict[str, list[dict]],
+    provenance: list[dict],
+    tombstones: list[dict],
+) -> bool:
+    """Does the file (`read_snapshot`'s result) know something the store does not?
+
+    True after a pull: a row the store never had, a newer edit, a delete made
+    elsewhere, or audit entries from another machine. A file that is only OLDER
+    than the store holds no news. These are the same rules `apply_snapshot`
+    imports by, so importing settles it.
+    """
+    ours = {
+        m["id"]: _to_dt(m.get("updated_at"))
+        for items in categories.values() for m in items if m.get("id")
+    }
+    deleted = {
+        t["memory_id"]: _to_dt(t.get("deleted_at"))
+        for t in tombstones if t.get("memory_id")
+    }
+
+    def newer(a: datetime | None, b: datetime | None) -> bool:
+        return a is not None and (b is None or a > b)
+
+    for items in held["categories"].values():
+        for mem in items:
+            stamp = _to_dt(mem.get("updated_at"))
+            if mem["id"] in ours:
+                if newer(stamp, ours[mem["id"]]):
+                    return True
+            elif mem["id"] not in deleted or newer(stamp, deleted[mem["id"]]):
+                return True
+    for tomb in held["tombstones"]:
+        mid = tomb["memory_id"]
+        if mid in ours and not newer(ours[mid], _to_dt(tomb.get("deleted_at"))):
+            return True
+
+    def keys(entries: list[dict]) -> set[tuple]:
+        return {
+            (p.get("memory_id"), p.get("operation"), _to_dt(p.get("created_at")))
+            for p in entries
+        }
+
+    return not keys(held["provenance"]) <= keys(provenance)
 
 
 def _content_key(

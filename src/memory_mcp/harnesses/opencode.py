@@ -12,7 +12,8 @@ OpenCode carries the MCP surface and a plugin lifecycle, and nothing else:
 - Lifecycle: a small plugin in `~/.config/opencode/plugins/` (global plugins
   load automatically) that runs the SAME hook scripts Claude runs -
   session-start.sh on `session.created`, session-end.sh on `session.idle`,
-  export-before-commit.sh on `tool.execute.before` for the `bash` tool.
+  and for the `bash` tool export-before-commit.sh on `tool.execute.before`,
+  import-after-pull.sh on `tool.execute.after`.
   There is no UserPromptSubmit equivalent, so no per-turn rules line; there
   is no PreToolUse equivalent whose verdict can refuse, so no edit gate.
 - Agents: OpenCode's agent format differs (mode/model/temperature/tools) and
@@ -39,8 +40,11 @@ from memory_mcp.harnesses.claude import (
 
 PLUGIN_SOURCE = Path(__file__).parent / "opencode-plugin" / "memory-mcp.js"
 #: The shared hook scripts memory-mcp.js runs (session.created, session.idle,
-#: tool.execute.before).
-PLUGIN_SCRIPTS = ("session-start.sh", "session-end.sh", "export-before-commit.sh")
+#: tool.execute.before, tool.execute.after).
+PLUGIN_SCRIPTS = (
+    "session-start.sh", "session-end.sh",
+    "export-before-commit.sh", "import-after-pull.sh",
+)
 
 
 def opencode_config_dir() -> Path:
@@ -266,7 +270,7 @@ class OpenCodeHarness:
         report.ok(
             f"Lifecycle plugin installed to {target} "
             "(session.created -> import+claim, session.idle -> export+update, "
-            "git add/commit -> export)"
+            "git add/commit -> export, git pull -> import)"
         )
         report.warn(
             "no per-turn rules line, no edit gate and no markdown nudge exist "

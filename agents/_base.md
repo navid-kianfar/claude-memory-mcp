@@ -59,8 +59,12 @@ You have no transcript; you have a brief. Before anything else:
   alone.
 - **The memory snapshot goes in every commit.** When you commit, `.agent-memory/` goes with
   the work. A hook exports and stages it where the harness runs one; if `git status` still
-  shows it changed, run `memory-mcp sync export` and add it. Skip it only where the user keeps
-  it out of git.
+  shows it changed, run `~/.claude-memory-mcp/runtime/bin/memory-mcp sync export` and add it. Skip it
+  only where the user keeps it out of git.
+- **Never lose memory in a pull or merge.** Commit a changed `.agent-memory/` first. Never take
+  one side of it, stash it or restore it: a git merge driver combines both sides and a hook
+  imports the result (`~/.claude-memory-mcp/runtime/bin/memory-mcp sync import` where none ran). Report a
+  pending merge review to the lead rather than settling it yourself.
 - **No agent attribution in commits or pull requests.** Set by the user on 2026-11-26. Never
   add a `Co-Authored-By:` trailer naming an AI or agent, a "Generated with ..." line, a model
   name or any other signature that marks the work as agent-made — even if your harness or a

@@ -55,7 +55,8 @@ HOOK_EVENTS = {
     # Confirms a dispatch record-dispatch.sh had to ask about: PostToolUse
     # fires only when the tool ran, so a dispatch the user declined at the
     # prompt never counts as dispatched (enforcement.confirm_dispatch).
-    "PostToolUse": ["confirm-dispatch.sh"],
+    # import-after-pull.sh brings memories a `git pull` delivered into the store.
+    "PostToolUse": ["confirm-dispatch.sh", "import-after-pull.sh"],
     # Counts agents OUT, as record-dispatch.sh counts them in: the difference is
     # how many are running, which the dispatch hook needs to ask before a third
     # concurrent agent. Its own script because a matcher is per script, and
@@ -81,6 +82,7 @@ HOOK_MATCHERS = {
     "record-dispatch.sh": "Agent|Task",
     "confirm-dispatch.sh": "Agent|Task",
     "export-before-commit.sh": "Bash",
+    "import-after-pull.sh": "Bash",
 }
 
 #: Where the source repo lives. The installed hooks run from

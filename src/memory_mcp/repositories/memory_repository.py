@@ -99,18 +99,26 @@ class MemoryRepository:
         created_by: str | None = None,
         approval_status: str = "approved",
         pending: bool = False,
+        approved_by: str | None = None,
+        approved_at: datetime | None = None,
+        created_at: datetime | None = None,
+        updated_at: datetime | None = None,
     ) -> Memory:
+        """Insert a memory. The two timestamps default to now; an import passes
+        the originals, because a row re-dated on arrival would beat a real edit
+        made elsewhere in the meantime."""
         with connect(project) as conn:
             conn.execute(
                 """
-                INSERT INTO memories (id, category, title, content, summary, tags, metadata, embedding, status, priority, source, related_ids, entities, expires_at, created_by, approval_status, pending)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO memories (id, category, title, content, summary, tags, metadata, embedding, status, priority, source, related_ids, entities, expires_at, created_by, approval_status, pending, approved_by, approved_at, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, current_timestamp::TIMESTAMP), COALESCE(?, current_timestamp::TIMESTAMP))
                 """,
                 [
                     memory_id, category, title, content, summary, tags,
                     json.dumps(metadata) if metadata else None,
                     embedding, status, priority, source, related_ids, entities, expires_at,
                     created_by, approval_status, pending,
+                    approved_by, approved_at, created_at, updated_at,
                 ],
             )
             row = conn.execute(
@@ -417,12 +425,14 @@ class MemoryRepository:
         """Apply a set of field updates. fields keys map to column names.
 
         Caller is responsible for serializing metadata (e.g. json.dumps).
+        `updated_at` becomes now unless `fields` carries one, as an import does.
         """
         if not fields:
             return self.get_by_id(project, memory_id)
 
         set_parts = [f"{k} = ?" for k in fields]
-        set_parts.append("updated_at = current_timestamp")
+        if "updated_at" not in fields:
+            set_parts.append("updated_at = current_timestamp")
         values = list(fields.values()) + [memory_id]
 
         with connect(project) as conn:

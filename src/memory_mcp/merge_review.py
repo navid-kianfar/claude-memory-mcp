@@ -208,6 +208,20 @@ def _changes(record: dict) -> tuple[list[dict], list[dict]]:
     return rows, tombstones
 
 
+def pending_versions(project_id: str | None, slug: str) -> tuple[frozenset, frozenset]:
+    """(row versions, tombstone versions) nobody has decided on yet."""
+    rows: set[tuple[str, str | None]] = set()
+    tombs: set[tuple[str, str | None]] = set()
+    for record in pending(project_id, slug):
+        changed_rows, changed_tombs = _changes(record)
+        rows |= {(r["id"], version_key(r.get("updated_at"))) for r in changed_rows if r.get("id")}
+        tombs |= {
+            (t["memory_id"], version_key(t.get("deleted_at")))
+            for t in changed_tombs if t.get("memory_id")
+        }
+    return frozenset(rows), frozenset(tombs)
+
+
 def held_versions(project_id: str | None, slug: str) -> tuple[frozenset, frozenset]:
     """(row versions, tombstone versions) an import must not apply.
 

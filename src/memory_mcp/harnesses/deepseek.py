@@ -88,6 +88,7 @@ DSH_HOOK_MATCHERS = {
     "record-dispatch.sh": "subagent|subagent_fork",
     "confirm-dispatch.sh": "subagent|subagent_fork",
     "export-before-commit.sh": "bash|pwsh",
+    "import-after-pull.sh": "bash|pwsh",
 }
 #: Claude events the bridge does not deliver. Stop carries our session-end
 #: script already; there is no SessionEnd in either harness's wiring.

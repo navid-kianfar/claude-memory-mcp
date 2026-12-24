@@ -46,6 +46,7 @@ class TestTheMatcherTable:
             "record-dispatch.sh": "Agent|Task",
             "confirm-dispatch.sh": "Agent|Task",
             "export-before-commit.sh": "Bash",
+            "import-after-pull.sh": "Bash",
         }
 
     def test_every_matcher_names_a_script_that_is_actually_installed(self):

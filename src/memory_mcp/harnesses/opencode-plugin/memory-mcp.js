@@ -13,6 +13,8 @@
 //   the Stop equivalent)
 // - tool.execute.before (bash) -> export-before-commit.sh  (export the
 //   snapshot before `git add` / `git commit`, and stage it for a commit)
+// - tool.execute.after (bash) -> import-after-pull.sh  (import the snapshot a
+//   `git pull` brought in; what it reports is added to the command's output)
 //
 // The scripts themselves are harness-neutral: they read a JSON payload on
 // stdin (cwd is what matters; the daemon resolves the project from it), print
@@ -49,6 +51,21 @@ export const MemoryMcpPlugin = async ({ directory, $ }) => {
         await $`echo ${payload} | bash ${HOOKS_DIR}/export-before-commit.sh`.quiet();
       } catch {
         // Throwing here would cancel the user's command.
+      }
+    },
+    "tool.execute.after": async (input, output) => {
+      const command = input?.args?.command;
+      if (!directory || input.tool !== "bash" || typeof command !== "string") return;
+      if (!/git[\s\S]*(pull|merge|rebase|cherry-pick|checkout|switch|reset|stash)/.test(command)) return;
+      try {
+        const payload = JSON.stringify({
+          cwd: directory, tool_name: "Bash", tool_input: { command },
+        });
+        const text = await $`echo ${payload} | bash ${HOOKS_DIR}/import-after-pull.sh`.quiet().text();
+        const notice = text.trim() && JSON.parse(text).hookSpecificOutput?.additionalContext;
+        if (notice && typeof output?.output === "string") output.output += `\n${notice}`;
+      } catch {
+        // The command already ran; a failed import is retried at the next export.
       }
     },
     event: async ({ event }) => {

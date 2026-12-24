@@ -116,6 +116,12 @@ def _parse_dt(value):
         return None
 
 
+def _naive(value):
+    """A snapshot timestamp as the store keeps them: without a timezone."""
+    parsed = _parse_dt(value)
+    return parsed.replace(tzinfo=None) if parsed else None
+
+
 def _is_newer(candidate, reference) -> bool:
     """True only when `candidate` is strictly newer than `reference`.
 
@@ -246,12 +252,11 @@ class SyncService:
                 added += 1
             for md, embedding in plan.updates:
                 current = self._memory_repo.get_by_id(project, md["id"])
-                if current is None or not self._differs(md, current):
-                    continue
-                if not self._snapshot_newer(md, current):
+                if current is None or not self._snapshot_newer(md, current):
                     continue
                 self._update(project, md, current, embedding)
-                updated += 1
+                # Taking over only the newer date is not a change to report.
+                updated += self._differs(md, current)
             result = {
                 "added": added,
                 "updated": updated,
@@ -291,7 +296,9 @@ class SyncService:
                     text = prepare_embedding_text(md["title"], md["content"])
                     inserts.append((md, embed_text(text)))
                     continue
-                if not (self._differs(md, existing) and self._snapshot_newer(md, existing)):
+                # Newer with the same content still counts: every machine has to
+                # settle on one date, or each rewrites the snapshot after a pull.
+                if not self._snapshot_newer(md, existing):
                     continue
                 embedding = None
                 if md["title"] != existing.title or md["content"] != existing.content:
@@ -405,6 +412,10 @@ class SyncService:
             status=md.get("status") or "active",
             created_by=md.get("created_by"),
             approval_status=md.get("approval_status") or "approved",
+            approved_by=md.get("approved_by"),
+            approved_at=_parse_dt(md.get("approved_at")),
+            created_at=_naive(md.get("created_at")),
+            updated_at=_naive(md.get("updated_at")),
         )
 
     def _update(
@@ -424,6 +435,10 @@ class SyncService:
             "created_by": md.get("created_by"),
             "approved_by": md.get("approved_by"),
             "approved_at": _parse_dt(md.get("approved_at")),
+            "source": md.get("source") or "sync",
+            "expires_at": _parse_dt(md.get("expires_at")),
+            "created_at": _naive(md.get("created_at")) or current.created_at,
+            "updated_at": _naive(md.get("updated_at")),
         }
         title_or_content_changed = (
             md["title"] != current.title or md["content"] != current.content

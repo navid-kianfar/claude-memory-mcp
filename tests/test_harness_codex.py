@@ -131,7 +131,7 @@ class TestNotify:
             CodexHarness().install_hooks(remote_url="https://r.example.com")
 
 
-class TestPreCommitExport:
+class TestShellHooks:
     def _groups(self, codex_home):
         return json.loads((codex_home / "hooks.json").read_text())["hooks"]["PreToolUse"]
 
@@ -142,6 +142,8 @@ class TestPreCommitExport:
         assert group["matcher"] == "^Bash$"
         assert group["hooks"][0]["command"].endswith("export-before-commit.sh")
         assert any("/hooks" in a for a in report.actions)
+        (after,) = json.loads((codex_home / "hooks.json").read_text())["hooks"]["PostToolUse"]
+        assert after["hooks"][0]["command"].endswith("import-after-pull.sh")
 
     def test_a_rerun_leaves_the_file_alone(self, codex_home):
         """Codex drops its trust in a hook whose definition changed."""

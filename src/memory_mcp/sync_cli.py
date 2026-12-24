@@ -60,6 +60,7 @@ from memory_mcp.db.snapshot import (
     read_snapshot,
     snapshot_db_path,
     snapshot_lock,
+    snapshot_matches,
     write_snapshot,
 )
 from memory_mcp.repositories import ProjectRepository
@@ -395,9 +396,19 @@ def _write_manifest(snap: Path, project_id: str | None, slug: str,
     snapshot database. `links=None` (a daemon too old to send them, or a JSON
     migration) keeps what the file already carries rather than erasing it.
     """
+    manifest = _manifest_content(snap, project_id, slug, categories, links)
+    (snap / _MANIFEST).write_text(json.dumps({
+        **manifest,
+        "exported_at": datetime.now(timezone.utc).isoformat(),
+    }, indent=2))
+
+
+def _manifest_content(snap: Path, project_id: str | None, slug: str,
+                      categories: dict[str, list], links: list | None) -> dict:
+    """The manifest without its timestamp: the part that says something."""
     if links is None:
         links = _read_manifest(snap).get("links")
-    (snap / _MANIFEST).write_text(json.dumps({
+    return {
         "version": 3,
         "project_id": project_id,
         "slug": slug,
@@ -405,8 +416,27 @@ def _write_manifest(snap: Path, project_id: str | None, slug: str,
         "schema_version": SNAPSHOT_SCHEMA_VERSION,
         "categories": sorted(c for c, items in categories.items() if items),
         "links": _manifest_links(links),
-        "exported_at": datetime.now(timezone.utc).isoformat(),
-    }, indent=2))
+    }
+
+
+def _is_current(snap: Path, db_path: Path, project_id: str | None, slug: str,
+                categories: dict[str, list], provenance: list,
+                tombstones: list, links: list | None) -> bool:
+    """Would an export change nothing but timestamps?
+
+    Exports run at every turn end and before every `git add` / `git commit`.
+    Rewriting an unchanged snapshot would leave the tree modified right after
+    each commit.
+    """
+    on_disk = _read_manifest(snap)
+    on_disk.pop("exported_at", None)
+    return (
+        on_disk == _manifest_content(snap, project_id, slug, categories, links)
+        and snapshot_matches(
+            db_path, project_id=project_id, slug=slug, categories=categories,
+            provenance=provenance, tombstones=tombstones,
+        )
+    )
 
 
 def _migrate_before_claim(cwd: str) -> None:
@@ -475,16 +505,25 @@ def _export(cwd: str) -> None:
         if legacy:
             categories = _merge_legacy_into(categories, legacy, tombstoned)
 
+        project_id = project.project_uid if project else None
+        if not legacy and not parse_failed and _is_current(
+            snap, db_path, project_id, slug, categories, provenance, tombstones,
+            payload.get("links"),
+        ):
+            _write_sidecars(snap)
+            print(f"[Memory MCP] {db_path} is already up to date")
+            _warn_if_ignored(snap)
+            return
+
         counts = write_snapshot(
             db_path,
-            project_id=project.project_uid if project else None,
+            project_id=project_id,
             slug=slug,
             categories=categories,
             provenance=provenance,
             tombstones=tombstones,
         )
-        _write_manifest(snap, project.project_uid if project else None, slug,
-                        categories, payload.get("links"))
+        _write_manifest(snap, project_id, slug, categories, payload.get("links"))
         _write_sidecars(snap)
         _retire_legacy_json(snap, db_path, parse_failed)
 

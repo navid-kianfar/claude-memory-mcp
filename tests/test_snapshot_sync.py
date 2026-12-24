@@ -188,6 +188,41 @@ class TestExport:
         assert manifest["snapshot"] == SNAPSHOT_DB_NAME
         assert manifest["project_id"] == "uid-expo"
 
+    def test_an_unchanged_store_leaves_every_file_untouched(
+        self, container, fake_daemon, tmp_path,
+    ):
+        """An export runs before each commit; rewriting equal content would
+        leave the tree modified straight after it."""
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        slug = _project(container, "same", repo)
+        _store(container, slug, "mandatory_rules", "R1", "always do this")
+        doomed = _store(container, slug, "decision", "D1", "we chose duckdb")
+        container.memory_service.delete(slug, doomed.id, hard=True)
+        sync_cli._export(str(repo))
+        before = {p.name: p.read_bytes() for p in _snap(repo).iterdir()}
+
+        sync_cli._export(str(repo))
+
+        assert {p.name: p.read_bytes() for p in _snap(repo).iterdir()} == before
+
+    def test_any_change_is_exported(self, container, fake_daemon, tmp_path):
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        slug = _project(container, "moved", repo)
+        kept = _store(container, slug, "decision", "D1", "we chose duckdb")
+        sync_cli._export(str(repo))
+
+        _store(container, slug, "mandatory_rules", "R1", "always do this")
+        sync_cli._export(str(repo))
+        assert "mandatory_rules" in read_snapshot(_snap(repo) / SNAPSHOT_DB_NAME)["categories"]
+
+        container.memory_service.delete(slug, kept.id, hard=True)
+        sync_cli._export(str(repo))
+        back = read_snapshot(_snap(repo) / SNAPSHOT_DB_NAME)
+        assert "decision" not in back["categories"]
+        assert [t["memory_id"] for t in back["tombstones"]] == [kept.id]
+
     def test_no_json_category_files_are_written(
         self, container, fake_daemon, tmp_path,
     ):

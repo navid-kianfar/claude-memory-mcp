@@ -47,9 +47,11 @@ HOOK_EVENTS = {
     # The only hooks here that can REFUSE anything. The others print into the
     # model's context and hope; a PreToolUse exit status decides whether the tool
     # runs, which is what makes "put the work on the board first" an invariant
-    # instead of a rule that held about 70% of the time. Two scripts, because
-    # they watch different tools: one the edits, one the dispatches.
-    "PreToolUse": ["require-task.sh", "record-dispatch.sh"],
+    # instead of a rule that held about 70% of the time. Separate scripts,
+    # because they watch different tools: the edits, the dispatches, and the
+    # shell. The shell one never refuses: it exports the memory snapshot before
+    # `git add` / `git commit` and stages it for a commit.
+    "PreToolUse": ["require-task.sh", "record-dispatch.sh", "export-before-commit.sh"],
     # Confirms a dispatch record-dispatch.sh had to ask about: PostToolUse
     # fires only when the tool ran, so a dispatch the user declined at the
     # prompt never counts as dispatched (enforcement.confirm_dispatch).
@@ -61,11 +63,11 @@ HOOK_EVENTS = {
     "SubagentStop": ["record-subagent-stop.sh"],
 }
 
-#: Which tools each script fires for. Keyed by SCRIPT, not by event: the two
+#: Which tools each script fires for. Keyed by SCRIPT, not by event: the
 #: PreToolUse scripts must not see each other's tools - require-task.sh on an
 #: Agent call would gate delegation, and record-dispatch.sh on an Edit would log
 #: every file as a dispatch. `_add_hook` already makes one group per command, so
-#: the installed settings.json simply gets two PreToolUse groups.
+#: the installed settings.json simply gets one PreToolUse group per script.
 #:
 #: A PreToolUse hook with no matcher at all would run on every Read and Grep: a
 #: needless round trip before each one, and a gate on exploration, which must
@@ -78,6 +80,7 @@ HOOK_MATCHERS = {
     "require-task.sh": "Edit|Write|NotebookEdit",
     "record-dispatch.sh": "Agent|Task",
     "confirm-dispatch.sh": "Agent|Task",
+    "export-before-commit.sh": "Bash",
 }
 
 #: Where the source repo lives. The installed hooks run from

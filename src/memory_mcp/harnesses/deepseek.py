@@ -80,13 +80,14 @@ HOOKS_PLUGIN_PACKAGE = "@deepseek-ai/dsh-hooks-claude-code"
 #: hold the adapter to it.
 FOREIGN_ROW_IDS = frozenset({"mcp-manager"})
 
-#: dsh's own tool names (tool-fs, subagent). The bridge's Claude dialect
+#: dsh's own tool names (tool-fs, subagent, tool-bash, tool-pwsh). The bridge's Claude dialect
 #: matches a literal `a|b` list exactly, so `edit` does not also match
 #: `notebook_edit`.
 DSH_HOOK_MATCHERS = {
     "require-task.sh": "edit|write|apply_patch",
     "record-dispatch.sh": "subagent|subagent_fork",
     "confirm-dispatch.sh": "subagent|subagent_fork",
+    "export-before-commit.sh": "bash|pwsh",
 }
 #: Claude events the bridge does not deliver. Stop carries our session-end
 #: script already; there is no SessionEnd in either harness's wiring.

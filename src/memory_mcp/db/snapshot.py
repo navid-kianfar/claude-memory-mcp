@@ -38,6 +38,7 @@ import json
 import os
 import time
 import uuid
+from collections import Counter
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import datetime
@@ -62,6 +63,7 @@ __all__ = [
     "SnapshotVersionError",
     "snapshot_db_path",
     "write_snapshot",
+    "snapshot_matches",
     "read_snapshot",
     "merge_snapshots",
     "snapshot_lock",
@@ -460,6 +462,72 @@ def _write_meta(conn: duckdb.DuckDBPyConnection, meta: dict) -> None:
     conn.executemany(
         "INSERT OR REPLACE INTO s.snapshot_meta (key, value) VALUES (?, ?)", rows,
     )
+
+
+def snapshot_matches(
+    path: Path | str,
+    *,
+    project_id: str | None,
+    slug: str,
+    categories: dict[str, list[dict]],
+    provenance: list[dict] | None = None,
+    tombstones: list[dict] | None = None,
+) -> bool:
+    """Does the file at `path` already hold exactly this content?
+
+    A rewrite never reproduces the same bytes - `exported_at` moves and DuckDB
+    lays pages out afresh - so git would show a change after an export that
+    changed nothing. Rows are compared as they would be stored. False when the
+    file is absent or unreadable, which means "write it".
+    """
+    try:
+        held = read_snapshot(path)
+    except (SnapshotError, duckdb.Error):
+        return False
+    meta = held["meta"]
+    if (held["schema_version"], meta.get("project_id"), meta.get("slug")) != (
+        SNAPSHOT_SCHEMA_VERSION, project_id, slug,
+    ):
+        return False
+    return _content_key(categories, provenance, tombstones) == _content_key(
+        held["categories"], held["provenance"], held["tombstones"],
+    )
+
+
+def _content_key(
+    categories: dict[str, list[dict]],
+    provenance: list[dict] | None,
+    tombstones: list[dict] | None,
+) -> tuple:
+    """The rows of a snapshot in a form that ignores order and equals itself
+    after a round trip through the file. Provenance has no key, so duplicates
+    are counted."""
+    memories = {}
+    for category, items in (categories or {}).items():
+        for mem in items or []:
+            if mem.get("id"):
+                row = _memory_row({"category": category, **mem})
+                memories[mem["id"]] = [
+                    _from_text(v, None) or None if c in _JSON_FIELDS else v
+                    for c, v in zip(_MEMORY_COLUMNS, row)
+                ]
+    trail = Counter(
+        (
+            p["memory_id"], p["operation"],
+            json.dumps(_from_text(_to_text(p.get("details")), None), sort_keys=True),
+            p.get("actor"), _to_dt(p.get("created_at")),
+        )
+        for p in provenance or []
+        if p.get("memory_id") and p.get("operation")
+    )
+    graves = {
+        t["memory_id"]: (
+            t.get("category"), t.get("title"), _to_dt(t.get("deleted_at")), t.get("actor"),
+        )
+        for t in tombstones or []
+        if t.get("memory_id")
+    }
+    return memories, trail, graves
 
 
 # ---------- read ----------

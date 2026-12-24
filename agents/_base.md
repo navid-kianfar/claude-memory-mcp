@@ -57,6 +57,10 @@ You have no transcript; you have a brief. Before anything else:
   half-day is the work most easily lost. When you stop before the task is done, for any reason,
   set `state="paused"` with a `**Stopped at**` comment: the next agent resumes from the task
   alone.
+- **The memory snapshot goes in every commit.** When you commit, `.agent-memory/` goes with
+  the work. A hook exports and stages it where the harness runs one; if `git status` still
+  shows it changed, run `memory-mcp sync export` and add it. Skip it only where the user keeps
+  it out of git.
 - **No agent attribution in commits or pull requests.** Set by the user on 2026-11-26. Never
   add a `Co-Authored-By:` trailer naming an AI or agent, a "Generated with ..." line, a model
   name or any other signature that marks the work as agent-made — even if your harness or a

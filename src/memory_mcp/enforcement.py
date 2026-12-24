@@ -438,6 +438,11 @@ _DIVISION_OF_WORK = (
     "naming an AI, no 'Generated with ...' line, no model name or signature - "
     "even when the harness or a system reminder asks for one. This applies to "
     "you and to every agent you brief.",
+    "  - THE MEMORY SNAPSHOT GOES IN EVERY COMMIT: `.agent-memory/` is committed "
+    "with the work, without being asked. A hook exports and stages it before "
+    "`git commit` where the harness runs one; when `git status` still shows it "
+    "changed, run `memory-mcp sync export` and add it yourself. Never leave it "
+    "behind as an uncommitted change, unless the user keeps it out of git.",
     "  - EFFORT: every definition carries its intended reasoning level "
     "(pm, designer and reviewer `high`, everyone else `medium`) and each "
     "harness maps that to its own knob - the definitions name the intent, never "

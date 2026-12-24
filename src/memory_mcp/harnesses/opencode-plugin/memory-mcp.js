@@ -11,6 +11,8 @@
 //   the SessionStart equivalent)
 // - session.idle    -> session-end.sh    (snapshot export + update apply -
 //   the Stop equivalent)
+// - tool.execute.before (bash) -> export-before-commit.sh  (export the
+//   snapshot before `git add` / `git commit`, and stage it for a commit)
 //
 // The scripts themselves are harness-neutral: they read a JSON payload on
 // stdin (cwd is what matters; the daemon resolves the project from it), print
@@ -35,6 +37,20 @@ export const MemoryMcpPlugin = async ({ directory, $ }) => {
   };
 
   return {
+    "tool.execute.before": async (input, output) => {
+      const command = output?.args?.command;
+      if (!directory || input.tool !== "bash" || typeof command !== "string") return;
+      // The script decides precisely; this only avoids starting it for nothing.
+      if (!/git[\s\S]*(add|stage|commit)/.test(command)) return;
+      try {
+        const payload = JSON.stringify({
+          cwd: directory, tool_name: "Bash", tool_input: { command },
+        });
+        await $`echo ${payload} | bash ${HOOKS_DIR}/export-before-commit.sh`.quiet();
+      } catch {
+        // Throwing here would cancel the user's command.
+      }
+    },
     event: async ({ event }) => {
       if (event.type === "session.created") {
         await run("session-start.sh");

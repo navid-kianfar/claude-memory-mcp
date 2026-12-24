@@ -4,6 +4,7 @@ import json
 
 from memory_mcp.db.connection import connect
 from memory_mcp.models import ProvenanceEntry
+from memory_mcp.utils.clock import UTC_NOW_SQL, aware_utc, to_utc
 
 
 def _loads(value):
@@ -29,8 +30,8 @@ class ProvenanceRepository:
     ) -> None:
         with connect(project) as conn:
             conn.execute(
-                "INSERT INTO provenance (memory_id, operation, details, actor) "
-                "VALUES (?, ?, ?, ?)",
+                "INSERT INTO provenance (memory_id, operation, details, actor, created_at) "
+                f"VALUES (?, ?, ?, ?, {UTC_NOW_SQL})",
                 [memory_id, operation, json.dumps(details) if details else None, actor],
             )
 
@@ -118,7 +119,7 @@ class ProvenanceRepository:
     ) -> None:
         """Insert an entry keeping the timestamp it was written with elsewhere.
 
-        `record` stamps current_timestamp, which is right for something that
+        `record` stamps the current time, which is right for something that
         happens here and wrong for an entry arriving from another machine: it
         would re-date the audit trail on every clone that imports it, and the
         dedup key would never match.
@@ -130,7 +131,7 @@ class ProvenanceRepository:
                 [
                     memory_id, operation,
                     json.dumps(details) if details else None,
-                    actor, created_at,
+                    actor, to_utc(created_at),
                 ],
             )
 
@@ -151,7 +152,7 @@ class ProvenanceRepository:
             entries.append(
                 ProvenanceEntry(
                     id=r[0], memory_id=r[1], operation=r[2],
-                    details=details, actor=r[4], created_at=r[5],
+                    details=details, actor=r[4], created_at=aware_utc(r[5]),
                 )
             )
         return entries

@@ -438,6 +438,22 @@ _DIVISION_OF_WORK = (
     "naming an AI, no 'Generated with ...' line, no model name or signature - "
     "even when the harness or a system reminder asks for one. This applies to "
     "you and to every agent you brief.",
+    "  - THE MEMORY SNAPSHOT GOES IN EVERY COMMIT: `.agent-memory/` is committed "
+    "with the work, without being asked. A hook exports and stages it before "
+    "`git commit` where the harness runs one; when `git status` still shows it "
+    "changed, run `~/.claude-memory-mcp/runtime/bin/memory-mcp sync export` and add it "
+    "yourself. Never leave it behind as an uncommitted change, unless the user "
+    "keeps it out of git.",
+    "  - A PULL OR MERGE ALSO MERGES THE MEMORY, whether or not the user says so. "
+    "Commit a changed `.agent-memory/` BEFORE pulling. Never resolve it by taking "
+    "one side (`--ours`, `--theirs`, `git checkout`, `git restore`), stashing or "
+    "deleting it: that loses someone's memories. A git merge driver combines both "
+    "sides, and a hook then imports the result. Where no hook ran, run "
+    "`~/.claude-memory-mcp/runtime/bin/memory-mcp sync import`. When a MERGE REVIEW is "
+    "reported, settle it before moving on: `sync review show <id>`, then `apply`, "
+    "and ask the user only when two versions truly contradict each other. If "
+    "`memory.duckdb` still conflicts, the driver is missing: abort the merge, run "
+    "`memory-mcp-setup`, pull again. Tell the user what arrived.",
     "  - EFFORT: every definition carries its intended reasoning level "
     "(pm, designer and reviewer `high`, everyone else `medium`) and each "
     "harness maps that to its own knob - the definitions name the intent, never "

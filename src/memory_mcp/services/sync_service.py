@@ -27,6 +27,7 @@ from memory_mcp.repositories import (
     MemoryRepository, ProjectRepository, ProvenanceRepository, SessionRepository,
     TaskRepository,
 )
+from memory_mcp.utils.clock import to_utc
 from memory_mcp.utils.text import prepare_embedding_text
 
 __all__ = ["SyncService", "SNAPSHOT_DIRNAME", "SYNC_CATEGORIES"]
@@ -38,7 +39,7 @@ __all__ = ["SyncService", "SNAPSHOT_DIRNAME", "SYNC_CATEGORIES"]
 _SYNC_FIELDS = (
     "title", "content", "summary", "status", "priority",
     "tags", "metadata", "related_ids", "entities",
-    "approval_status", "created_by", "approved_by", "approved_at",
+    "approval_status", "created_by", "approved_by",
 )
 
 # One import per project at a time. The daemon serves HTTP on a thread pool, and
@@ -116,21 +117,21 @@ def _parse_dt(value):
         return None
 
 
+def _stored(value):
+    """A snapshot timestamp as the store keeps them: naive UTC."""
+    return to_utc(_parse_dt(value))
+
+
 def _is_newer(candidate, reference) -> bool:
     """True only when `candidate` is strictly newer than `reference`.
 
-    Naive comparison after stripping tzinfo: the store writes naive local
-    timestamps, and a mixed-awareness comparison raises rather than answering.
+    Both sides are UTC, with or without the zone attached, and a comparison of
+    the two spellings raises rather than answering.
     An unknown timestamp on either side is never "newer".
     """
     if candidate is None or reference is None:
         return False
-    try:
-        left = candidate.replace(tzinfo=None)
-        right = reference.replace(tzinfo=None)
-    except AttributeError:
-        return False
-    return left > right
+    return to_utc(candidate) > to_utc(reference)
 
 
 class SyncService:
@@ -246,12 +247,11 @@ class SyncService:
                 added += 1
             for md, embedding in plan.updates:
                 current = self._memory_repo.get_by_id(project, md["id"])
-                if current is None or not self._differs(md, current):
-                    continue
-                if not self._snapshot_newer(md, current):
+                if current is None or not self._snapshot_newer(md, current):
                     continue
                 self._update(project, md, current, embedding)
-                updated += 1
+                # Taking over only the newer date is not a change to report.
+                updated += self._differs(md, current)
             result = {
                 "added": added,
                 "updated": updated,
@@ -291,7 +291,9 @@ class SyncService:
                     text = prepare_embedding_text(md["title"], md["content"])
                     inserts.append((md, embed_text(text)))
                     continue
-                if not (self._differs(md, existing) and self._snapshot_newer(md, existing)):
+                # Newer with the same content still counts: every machine has to
+                # settle on one date, or each rewrites the snapshot after a pull.
+                if not self._snapshot_newer(md, existing):
                     continue
                 embedding = None
                 if md["title"] != existing.title or md["content"] != existing.content:
@@ -353,7 +355,7 @@ class SyncService:
             mid, op = entry.get("memory_id"), entry.get("operation")
             if not mid or not op:
                 continue
-            created = _parse_dt(entry.get("created_at"))
+            created = _stored(entry.get("created_at"))
             key = (mid, op, created.isoformat() if created else None)
             if key in known:
                 continue
@@ -366,6 +368,8 @@ class SyncService:
 
     def _differs(self, md: dict, memory) -> bool:
         current = _mem_to_dict(memory)
+        if _stored(md.get("approved_at")) != to_utc(memory.approved_at):
+            return True
         return any(md.get(f) != current.get(f) for f in _SYNC_FIELDS)
 
     def _snapshot_newer(self, md: dict, memory) -> bool:
@@ -373,18 +377,10 @@ class SyncService:
 
         Prevents a stale snapshot from overwriting a more recent local edit.
         """
-        snap = _parse_dt(md.get("updated_at"))
+        snap = _stored(md.get("updated_at"))
         if snap is None:
             return False
-        current = memory.updated_at
-        if current is None:
-            return True
-        try:
-            snap = snap.replace(tzinfo=None)
-            current = current.replace(tzinfo=None)
-            return snap > current
-        except Exception:  # noqa: BLE001
-            return False
+        return memory.updated_at is None or snap > to_utc(memory.updated_at)
 
     def _insert(self, project: str, md: dict, embedding: list[float]) -> None:
         self._memory_repo.insert(
@@ -405,6 +401,10 @@ class SyncService:
             status=md.get("status") or "active",
             created_by=md.get("created_by"),
             approval_status=md.get("approval_status") or "approved",
+            approved_by=md.get("approved_by"),
+            approved_at=_parse_dt(md.get("approved_at")),
+            created_at=_stored(md.get("created_at")),
+            updated_at=_stored(md.get("updated_at")),
         )
 
     def _update(
@@ -424,6 +424,10 @@ class SyncService:
             "created_by": md.get("created_by"),
             "approved_by": md.get("approved_by"),
             "approved_at": _parse_dt(md.get("approved_at")),
+            "source": md.get("source") or "sync",
+            "expires_at": _parse_dt(md.get("expires_at")),
+            "created_at": _stored(md.get("created_at")) or current.created_at,
+            "updated_at": _stored(md.get("updated_at")),
         }
         title_or_content_changed = (
             md["title"] != current.title or md["content"] != current.content

@@ -770,7 +770,9 @@ class TaskRepository:
                     (SELECT s.started_at FROM sessions s WHERE s.id = ?),
                     (SELECT max(e.end_at) FROM task_time_entries e
                       WHERE e.session_id = ? AND e.task_id <> ? AND e.end_at IS NOT NULL),
-                    (SELECT max(p.created_at) FROM provenance p
+                    -- Provenance is dated in UTC and everything else here is local.
+                    (SELECT max(p.created_at) AT TIME ZONE 'UTC'
+                            AT TIME ZONE current_setting('TimeZone') FROM provenance p
                       WHERE p.memory_id <> ?
                         AND json_extract_string(p.details, '$.session_id') = ?
                         AND (p.operation = ?

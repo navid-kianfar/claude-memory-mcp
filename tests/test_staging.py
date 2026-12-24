@@ -171,7 +171,7 @@ def _expire(project, memory_id):
     with connect(project) as conn:
         conn.execute(
             "UPDATE memories SET expires_at = ? WHERE id = ?",
-            [datetime.now(timezone.utc) - timedelta(minutes=1), memory_id],
+            [datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(minutes=1), memory_id],
         )
 
 

@@ -56,10 +56,13 @@ from memory_mcp import merge_review
 from memory_mcp.db.snapshot import (
     SnapshotError,
     SnapshotVersionError,
+    local_dates_to_utc,
     read_legacy_portable,
     read_snapshot,
     snapshot_db_path,
+    snapshot_has_news,
     snapshot_lock,
+    snapshot_matches,
     write_snapshot,
 )
 from memory_mcp.repositories import ProjectRepository
@@ -201,7 +204,10 @@ def _read_legacy_json(snap: Path) -> tuple[dict[str, list], list[str]]:
             parse_failed.append(category)
             continue
         if isinstance(items, list):
-            categories[category] = items
+            # Written before dates were UTC, like everything in this format.
+            categories[category] = [
+                local_dates_to_utc(m) if isinstance(m, dict) else m for m in items
+            ]
         else:
             parse_failed.append(category)
     return categories, parse_failed
@@ -395,9 +401,19 @@ def _write_manifest(snap: Path, project_id: str | None, slug: str,
     snapshot database. `links=None` (a daemon too old to send them, or a JSON
     migration) keeps what the file already carries rather than erasing it.
     """
+    (snap / _MANIFEST).write_text(json.dumps(
+        _manifest_content(snap, project_id, slug, categories, links), indent=2,
+    ))
+
+
+def _manifest_content(snap: Path, project_id: str | None, slug: str,
+                      categories: dict[str, list], links: list | None) -> dict:
+    """What the manifest says. It carries no export time: git merges this
+    file line by line, and a line that differs on every machine would conflict
+    on every pull. The database holds the time."""
     if links is None:
         links = _read_manifest(snap).get("links")
-    (snap / _MANIFEST).write_text(json.dumps({
+    return {
         "version": 3,
         "project_id": project_id,
         "slug": slug,
@@ -405,8 +421,25 @@ def _write_manifest(snap: Path, project_id: str | None, slug: str,
         "schema_version": SNAPSHOT_SCHEMA_VERSION,
         "categories": sorted(c for c, items in categories.items() if items),
         "links": _manifest_links(links),
-        "exported_at": datetime.now(timezone.utc).isoformat(),
-    }, indent=2))
+    }
+
+
+def _is_current(snap: Path, db_path: Path, project_id: str | None, slug: str,
+                categories: dict[str, list], provenance: list,
+                tombstones: list, links: list | None) -> bool:
+    """Would an export change nothing but timestamps?
+
+    Exports run at every turn end and before every `git add` / `git commit`.
+    Rewriting an unchanged snapshot would leave the tree modified right after
+    each commit.
+    """
+    return (
+        _read_manifest(snap) == _manifest_content(snap, project_id, slug, categories, links)
+        and snapshot_matches(
+            db_path, project_id=project_id, slug=slug, categories=categories,
+            provenance=provenance, tombstones=tombstones,
+        )
+    )
 
 
 def _migrate_before_claim(cwd: str) -> None:
@@ -462,6 +495,25 @@ def _export(cwd: str) -> None:
     snap = _snapshot_dir(cwd, slug)
     db_path = snapshot_db_path(snap)
 
+    try:
+        pulled = read_snapshot(db_path)
+    except SnapshotVersionError as e:
+        # A newer build wrote it. Overwriting would drop what this one cannot read.
+        print(f"[Memory MCP] {e}")
+        return
+    except SnapshotError:
+        pulled = None  # absent or unreadable: there is nothing to keep
+    if pulled is not None:
+        # A `git pull` may have replaced the file since the last import. What it
+        # brought goes into the store first, or this write would erase it. A
+        # failure here raises, which leaves the pulled file as it is.
+        store = _daemon(f"/api/projects/{slug}/sync-export")
+        if snapshot_has_news(
+            pulled, store.get("categories") or {},
+            store.get("provenance") or [], store.get("tombstones") or [],
+        ):
+            _import_snapshot(slug, snap)
+
     # The lock spans the read from the daemon as well as the write: two
     # exports interleaving could otherwise land an older read over a newer one.
     with snapshot_lock(snap):
@@ -470,21 +522,33 @@ def _export(cwd: str) -> None:
         provenance = payload.get("provenance") or []
         tombstones = payload.get("tombstones") or []
 
+        if pulled is not None:
+            categories, tombstones = _keep_undecided(slug, pulled, categories, tombstones)
+
         legacy, parse_failed = _read_legacy_json(snap)
         tombstoned = {t["memory_id"] for t in tombstones if t.get("memory_id")}
         if legacy:
             categories = _merge_legacy_into(categories, legacy, tombstoned)
 
+        project_id = project.project_uid if project else None
+        if not legacy and not parse_failed and _is_current(
+            snap, db_path, project_id, slug, categories, provenance, tombstones,
+            payload.get("links"),
+        ):
+            _write_sidecars(snap)
+            print(f"[Memory MCP] {db_path} is already up to date")
+            _warn_if_ignored(snap)
+            return
+
         counts = write_snapshot(
             db_path,
-            project_id=project.project_uid if project else None,
+            project_id=project_id,
             slug=slug,
             categories=categories,
             provenance=provenance,
             tombstones=tombstones,
         )
-        _write_manifest(snap, project.project_uid if project else None, slug,
-                        categories, payload.get("links"))
+        _write_manifest(snap, project_id, slug, categories, payload.get("links"))
         _write_sidecars(snap)
         _retire_legacy_json(snap, db_path, parse_failed)
 
@@ -494,6 +558,46 @@ def _export(cwd: str) -> None:
         f"to {db_path}"
     )
     _warn_if_ignored(snap)
+
+
+def _keep_undecided(
+    slug: str, pulled: dict, categories: dict[str, list], tombstones: list,
+) -> tuple[dict[str, list], list]:
+    """Carry changes still waiting for a merge review through an export.
+
+    They are held back from the store, so the store alone would write a file
+    without them, and a commit made before the review would publish that. Only
+    versions the file really holds are kept: a review left over from an aborted
+    merge adds nothing. A local edit newer than theirs wins, as on import.
+    """
+    rows, tombs = merge_review.pending_versions(_project_uid(slug), slug)
+    if not rows and not tombs:
+        return categories, tombstones
+    version = merge_review.version_key
+    ours = {
+        m["id"]: version(m.get("updated_at")) or ""
+        for items in categories.values() for m in items
+    }
+    theirs = {
+        m["id"]: m
+        for items in pulled["categories"].values() for m in items
+        if (m["id"], version(m.get("updated_at"))) in rows
+        and (version(m.get("updated_at")) or "") > ours.get(m["id"], "")
+    }
+    deletes = [
+        t for t in pulled["tombstones"]
+        if (t["memory_id"], version(t.get("deleted_at"))) in tombs
+        and t["memory_id"] in ours
+        and (version(t.get("deleted_at")) or "") >= ours[t["memory_id"]]
+    ]
+    replaced = theirs.keys() | {t["memory_id"] for t in deletes}
+    kept = {
+        category: [m for m in items if m["id"] not in replaced]
+        for category, items in categories.items()
+    }
+    for mem in theirs.values():
+        kept.setdefault(mem["category"], []).append(mem)
+    return kept, [*tombstones, *deletes]
 
 
 def _import(cwd: str) -> None:

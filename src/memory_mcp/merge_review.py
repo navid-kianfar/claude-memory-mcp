@@ -31,6 +31,8 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 from memory_mcp.config import settings
+from memory_mcp.db.snapshot import local_dates_to_utc
+from memory_mcp.utils.clock import to_utc
 
 REVIEW_DIRNAME = "merge-reviews"
 
@@ -83,6 +85,7 @@ def new_record(
         "removed": review.get("removed") or [],
         "kept_ours": review.get("kept_ours") or [],
         "skipped": [],
+        "utc": True,
     }
 
 
@@ -112,7 +115,32 @@ def load(review_id: str) -> dict:
         raise ReviewError(f"Review {review_id} could not be read: {e}") from e
     if not isinstance(data, dict):
         raise ReviewError(f"Review {review_id} is not a review record.")
-    return data
+    return _in_utc(data)
+
+
+def _in_utc(record: dict) -> dict:
+    """A record saved while memory dates were local time, converted.
+
+    An import holds rows back by their exact date, so an unconverted record
+    would stop matching the rows it is about.
+    """
+    if record.get("utc"):
+        return record
+
+    def pairs(name: str) -> list[dict]:
+        return [
+            {k: local_dates_to_utc(v) if isinstance(v, dict) else v for k, v in entry.items()}
+            for entry in record.get(name) or []
+        ]
+
+    return {
+        **record,
+        "added": [local_dates_to_utc(row) for row in record.get("added") or []],
+        "changed": pairs("changed"),
+        "removed": pairs("removed"),
+        "kept_ours": pairs("kept_ours"),
+        "utc": True,
+    }
 
 
 def belongs_to(record: dict, project_id: str | None, slug: str) -> bool:
@@ -143,7 +171,7 @@ def for_project(project_id: str | None, slug: str) -> tuple[dict, ...]:
         except (OSError, ValueError):
             continue
         if isinstance(data, dict) and belongs_to(data, project_id, slug):
-            records.append(data)
+            records.append(_in_utc(data))
     return tuple(records)
 
 
@@ -206,6 +234,20 @@ def _changes(record: dict) -> tuple[list[dict], list[dict]]:
     tombstones = [entry["tombstone"] for entry in record.get("removed") or []
                   if entry.get("tombstone")]
     return rows, tombstones
+
+
+def pending_versions(project_id: str | None, slug: str) -> tuple[frozenset, frozenset]:
+    """(row versions, tombstone versions) nobody has decided on yet."""
+    rows: set[tuple[str, str | None]] = set()
+    tombs: set[tuple[str, str | None]] = set()
+    for record in pending(project_id, slug):
+        changed_rows, changed_tombs = _changes(record)
+        rows |= {(r["id"], version_key(r.get("updated_at"))) for r in changed_rows if r.get("id")}
+        tombs |= {
+            (t["memory_id"], version_key(t.get("deleted_at")))
+            for t in changed_tombs if t.get("memory_id")
+        }
+    return frozenset(rows), frozenset(tombs)
 
 
 def held_versions(project_id: str | None, slug: str) -> tuple[frozenset, frozenset]:
@@ -361,4 +403,4 @@ def _parse(value: object) -> datetime | None:
             parsed = datetime.fromisoformat(str(value))
         except ValueError:
             return None
-    return parsed.replace(tzinfo=None) if parsed.tzinfo else parsed
+    return to_utc(parsed)

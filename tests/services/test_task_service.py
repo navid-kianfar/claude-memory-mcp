@@ -862,13 +862,14 @@ def _wipe_clock(slug, task_id, *, minutes_ago):
     in_progress `minutes_ago` - but whose clock was never running, which is the
     shape of every row written before the clock became mechanical.
     """
-    from datetime import datetime, timedelta
+    from datetime import datetime, timedelta, timezone
 
     conn = get_connection(slug)
     conn.execute("DELETE FROM task_time_entries WHERE task_id = ?", [task_id])
     conn.execute(
+        # The audit trail is UTC; DuckDB would cast an aware value to local time.
         "UPDATE provenance SET created_at = ? WHERE memory_id = ?",
-        [datetime.now() - timedelta(minutes=minutes_ago), task_id],
+        [datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(minutes=minutes_ago), task_id],
     )
 
 

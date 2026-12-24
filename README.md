@@ -27,11 +27,11 @@ hooks it offers, where agent definitions go — and `memory-mcp-setup` configure
 
 | Harness | MCP config | Lifecycle hooks | Agent team |
 |---|---|---|---|
-| **Claude Code** | `~/.claude.json` | full (per-turn rules, session start/end, edit gate) | `~/.claude/agents/` |
+| **Claude Code** | `~/.claude.json` | full (per-turn rules, session start/end, edit gate, memory export before a commit and import after a pull) | `~/.claude/agents/` |
 | **ZCode** | `~/.zcode/cli/config.json` → `mcp.servers` | full (same events; no `SubagentStop`) | `~/.zcode/agents/` |
-| **Codex** | `~/.codex/config.toml` → `[mcp_servers.memory]` | `notify` at turn end (export + update) | not supported by Codex |
-| **OpenCode** | `opencode.jsonc` → `mcp` (comments preserved) | a small plugin (session start/end) | not verified; briefs ride MCP |
-| **DeepSeek Harness** (`dsh`, preview) | `$DSH_HOME/cordis.patch.yml` → an inserted `dsh-mcp-client` row | via the `dsh-hooks-claude-code` bridge plugin (you install it; setup prints the command): per-turn rules, session start, edit gate, dispatch ledger; no `SessionEnd`, no attachment inbox | none (no file-based definitions); role briefs ride the dispatch prompt |
+| **Codex** | `~/.codex/config.toml` → `[mcp_servers.memory]` | `notify` at turn end (export + update); export before a commit and import after a pull via `~/.codex/hooks.json`, once you trust them with `/hooks` | not supported by Codex |
+| **OpenCode** | `opencode.jsonc` → `mcp` (comments preserved) | a small plugin (session start/end, export before a commit, import after a pull) | not verified; briefs ride MCP |
+| **DeepSeek Harness** (`dsh`, preview) | `$DSH_HOME/cordis.patch.yml` → an inserted `dsh-mcp-client` row | via the `dsh-hooks-claude-code` bridge plugin (you install it; setup prints the command): per-turn rules, session start, edit gate, dispatch ledger, export before a commit, import after a pull; no `SessionEnd`, no attachment inbox | none (no file-based definitions); role briefs ride the dispatch prompt |
 
 The core — memory, tasks, the asoode board mirror, the digest — is identical for
 every harness, because it lives in the daemon, not in the client. A task created

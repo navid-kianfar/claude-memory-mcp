@@ -17,9 +17,15 @@ invokes on turn events, with the JSON payload appended as the last argument.
 The wrapper installed here runs the SAME session-end scripts Claude runs
 (export + update apply) on each notify. Codex has one `notify` slot, so a
 user's existing notify is CHAINED - kept in our command and run by the
-wrapper with the same payload - never overwritten. There is no
-per-turn prompt hook and no tool gate, and Codex has no subagent system - all
-three are declared, not faked.
+wrapper with the same payload - never overwritten. No per-turn rules line, no
+edit gate and no agent team are wired; all three are declared, not faked.
+
+Two lifecycle hooks are wired, in `~/.codex/hooks.json` (Claude-format groups,
+same stdin payload): on `Bash`, `PreToolUse` runs export-before-commit.sh, so a
+commit carries the memory stored in the same turn, and `PostToolUse` runs
+import-after-pull.sh, so pulled memory reaches the store. Codex SKIPS a hook until the
+user trusts it with `/hooks`, and asks again whenever its definition changes,
+so an entry is rewritten only when it differs.
 
 The one instruction-file touch is a machine-level wiring pointer in
 `~/.codex/AGENTS.md` (Codex reads it globally): a folder with `.agent-memory/`
@@ -31,6 +37,7 @@ tools, never through instruction files.
 
 import json
 import re
+import shlex
 import subprocess
 import tomllib
 from pathlib import Path
@@ -50,6 +57,15 @@ from memory_mcp.harnesses.claude import (
 NOTIFY_WRAPPER_NAME = "codex-notify.sh"
 #: The shared hook script the notify wrapper runs at every turn end.
 SESSION_END_SCRIPT = "session-end.sh"
+#: The shared hook scripts Codex runs around a shell command, by event.
+SHELL_HOOKS = {
+    "PreToolUse": "export-before-commit.sh",
+    "PostToolUse": "import-after-pull.sh",
+}
+#: Codex's matcher is a regex over the tool name.
+SHELL_TOOL_MATCHER = "^Bash$"
+#: Seconds. Above the scripts' own limits, so each script ends itself.
+SHELL_HOOK_TIMEOUT = 40
 #: Second element of our `notify` command. Marks the entry as ours, and in the
 #: wrapper separates it from a chained user command that follows.
 NOTIFY_MARKER = "memory-mcp"
@@ -78,6 +94,10 @@ def codex_dir() -> Path:
 
 def codex_config_path() -> Path:
     return codex_dir() / "config.toml"
+
+
+def codex_hooks_path() -> Path:
+    return codex_config_path().parent / "hooks.json"
 
 
 def codex_agents_path() -> Path:
@@ -249,6 +269,14 @@ class CodexHarness:
             f"notify wired to {wrapper_dest} (turn end -> export + update apply)"
         )
 
+        for script in SHELL_HOOKS.values():
+            if script not in present:
+                report.warn(f"{script} was not found in {source} - not wired")
+        _wire_shell_hooks(report, {
+            event: hooks_dest / script
+            for event, script in SHELL_HOOKS.items() if script in present
+        })
+
         pointer = _upsert_agents_pointer(codex_agents_path())
         if pointer == "updated":
             report.ok(f"Wiring pointer updated in {codex_agents_path()}")
@@ -263,6 +291,57 @@ class CodexHarness:
             "Codex has no subagent system to install a team into; briefs ride "
             "the MCP instructions and memory_session_start"
         )
+
+
+def _wire_shell_hooks(report: ChangeReport, scripts: dict[str, Path]) -> None:
+    """Put our groups in hooks.json, leaving every other hook alone.
+
+    An entry that is already right is not touched: Codex trusts a hook by the
+    hash of its definition, and a needless change would switch it off until the
+    user reviews it again.
+    """
+    path = codex_hooks_path()
+    config: object = {}
+    if path.exists():
+        try:
+            config = json.loads(path.read_text())
+        except ValueError as e:
+            report.warn(f"{path} does not parse as JSON ({e}) - skipping hooks.")
+            return
+    events = config.setdefault("hooks", {}) if isinstance(config, dict) else None
+    if not isinstance(events, dict) or not all(
+        isinstance(events.get(event, []), list) for event in scripts
+    ):
+        report.conflict(f"{path} is not in Codex's hooks format; left as is")
+        return
+
+    changed = False
+    for event, script in scripts.items():
+        ours = {
+            "matcher": SHELL_TOOL_MATCHER,
+            "hooks": [{
+                "type": "command",
+                "command": shlex.quote(str(script)),
+                "timeout": SHELL_HOOK_TIMEOUT,
+            }],
+        }
+        groups = events.get(event, [])
+        if ours in groups:
+            continue
+        # An entry from another install path or an older definition is replaced.
+        kept = [g for g in groups if script.name not in json.dumps(g)]
+        events[event] = [*kept, ours]
+        changed = True
+    if not changed:
+        report.ok(f"git export/import hooks already in {path}")
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(config, indent=2) + "\n")
+    report.ok(f"git export/import hooks written to {path}")
+    report.warn(
+        "Codex skips a new hook until you trust it: open Codex, run /hooks and "
+        "approve the memory-mcp entries"
+    )
 
 
 def _chained_notify(existing: object, wrapper: Path) -> list[str] | None:

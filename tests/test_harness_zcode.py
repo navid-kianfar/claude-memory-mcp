@@ -101,6 +101,7 @@ class TestHooks:
         matchers = {g.get("matcher") for g in pre}
         assert "Edit|Write|NotebookEdit" in matchers
         assert "Agent|Task" in matchers
+        assert "Bash" in matchers
 
     def test_reinstall_does_not_duplicate(self, harness, zcode_home):
         harness.install_hooks()

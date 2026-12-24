@@ -515,6 +515,30 @@ class TestMergesAreReviewed:
         assert container.memory_repo.get_by_id(project, kept.id).content == "ours"
         assert container.memory_repo.get_by_id(project, doomed.id) is not None
 
+    def test_an_export_before_the_review_keeps_their_changes_in_the_file(
+        self, container, project, repo, tmp_path, daemon, capsys,
+    ):
+        """A commit made while the review waits must not publish a snapshot
+        without the other side's memories. Declining takes them out."""
+        _, _, kept, doomed = self._setup_merge(container, project, repo, tmp_path, capsys)
+        path = repo / SNAPSHOT_DIRNAME / SNAPSHOT_DB_NAME
+
+        def rows():
+            return {m["id"]: m["content"] for m in read_snapshot(path)["categories"]["decision"]}
+
+        sync_cli._export(str(repo))
+        sync_cli._export(str(repo))
+
+        assert rows() == {kept.id: "theirs edited it", "new-one": "added on the branch"}
+        assert container.memory_repo.get_by_id(project, kept.id).content == "ours"
+        assert container.memory_repo.get_by_id(project, "new-one") is None
+
+        (record,) = merge_review.pending(f"uid-{project}", project)
+        sync_cli.main(["review", "reject", record["id"], "--cwd", str(repo)])
+        sync_cli._export(str(repo))
+
+        assert rows() == {kept.id: "ours", doomed.id: "will be deleted by theirs"}
+
     def test_show_renders_the_diff(self, container, project, repo, tmp_path, daemon, capsys):
         self._setup_merge(container, project, repo, tmp_path, capsys)
         (record,) = merge_review.pending(f"uid-{project}", project)
@@ -582,12 +606,12 @@ def test_v20_db_gains_the_branch_column_and_the_registry(tmp_path):
     conn = duckdb.connect(str(db))
     try:
         assert get_schema_version(conn) == 20
-        assert run_migrations(conn) == CURRENT_SCHEMA_VERSION == 21
+        assert run_migrations(conn) == CURRENT_SCHEMA_VERSION == 22
         assert conn.execute("SELECT id, state, branch FROM tasks").fetchall() == [
             ("t1", "done", None),
         ], "the existing task keeps its state and is unmarked"
         conn.execute("INSERT INTO worktrees (path, branch) VALUES ('/w', 'b')")
-        assert run_migrations(conn) == 21, "idempotent"
+        assert run_migrations(conn) == 22, "idempotent"
     finally:
         conn.close()
 

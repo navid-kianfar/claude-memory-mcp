@@ -45,6 +45,8 @@ class TestTheMatcherTable:
             "require-task.sh": "Edit|Write|NotebookEdit",
             "record-dispatch.sh": "Agent|Task",
             "confirm-dispatch.sh": "Agent|Task",
+            "export-before-commit.sh": "Bash",
+            "import-after-pull.sh": "Bash",
         }
 
     def test_every_matcher_names_a_script_that_is_actually_installed(self):
@@ -53,7 +55,7 @@ class TestTheMatcherTable:
 
         assert set(setup_mod.HOOK_MATCHERS) <= installed
 
-    def test_both_pretooluse_scripts_have_a_matcher(self):
+    def test_every_pretooluse_script_has_a_matcher(self):
         """A PreToolUse hook with no matcher runs on every Read and Grep: a round
         trip before each one, and a gate on exploration."""
         for script in setup_mod.HOOK_EVENTS["PreToolUse"]:

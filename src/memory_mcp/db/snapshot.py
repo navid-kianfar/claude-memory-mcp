@@ -38,9 +38,10 @@ import json
 import os
 import time
 import uuid
+from collections import Counter
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 import duckdb
@@ -55,13 +56,17 @@ from memory_mcp.constants import (
     SNAPSHOT_BLOCK_SIZE,
     SNAPSHOT_DB_NAME,
     SNAPSHOT_SCHEMA_VERSION,
+    SNAPSHOT_UTC_VERSION,
 )
+from memory_mcp.utils.clock import local_text_to_utc, to_utc
 
 __all__ = [
     "SnapshotError",
     "SnapshotVersionError",
     "snapshot_db_path",
     "write_snapshot",
+    "snapshot_matches",
+    "snapshot_has_news",
     "read_snapshot",
     "merge_snapshots",
     "snapshot_lock",
@@ -115,6 +120,9 @@ _COMPARED_COLUMNS = (
 # Fields stored as JSON text rather than a DuckDB LIST/STRUCT (see module docs).
 _JSON_FIELDS = ("tags", "metadata", "related_ids", "entities")
 _TIMESTAMP_FIELDS = ("expires_at", "created_at", "updated_at", "approved_at")
+
+#: Every date key any row of a snapshot carries.
+_DATE_KEYS = frozenset({*_TIMESTAMP_FIELDS, "deleted_at"})
 
 # The snapshot's own tables. `{s}` is the attached alias, so the same statements
 # create a fresh export and a merge output without string surgery at the call site.
@@ -217,12 +225,12 @@ def _to_dt(value) -> datetime | None:
     if value is None or value == "":
         return None
     if isinstance(value, datetime):
-        return value.replace(tzinfo=None) if value.tzinfo else value
+        return to_utc(value)
     try:
         parsed = datetime.fromisoformat(str(value))
     except (ValueError, TypeError):
         return None
-    return parsed.replace(tzinfo=None) if parsed.tzinfo else parsed
+    return to_utc(parsed)
 
 
 def _from_dt(value) -> str | None:
@@ -231,6 +239,13 @@ def _from_dt(value) -> str | None:
     if isinstance(value, datetime):
         return value.isoformat()
     return str(value)
+
+
+def local_dates_to_utc(row: dict) -> dict:
+    """A memory, provenance or tombstone dict from before dates were UTC."""
+    return {
+        k: local_text_to_utc(v) if k in _DATE_KEYS else v for k, v in row.items()
+    }
 
 
 def _memory_row(mem: dict) -> list:
@@ -433,7 +448,7 @@ def write_snapshot(
             "schema_version": str(SNAPSHOT_SCHEMA_VERSION),
             "project_id": project_id,
             "slug": slug,
-            "exported_at": exported_at or datetime.now().isoformat(timespec="seconds"),
+            "exported_at": exported_at or datetime.now(timezone.utc).isoformat(timespec="seconds"),
         })
         conn.execute("CHECKPOINT s")
     except Exception:
@@ -460,6 +475,119 @@ def _write_meta(conn: duckdb.DuckDBPyConnection, meta: dict) -> None:
     conn.executemany(
         "INSERT OR REPLACE INTO s.snapshot_meta (key, value) VALUES (?, ?)", rows,
     )
+
+
+def snapshot_matches(
+    path: Path | str,
+    *,
+    project_id: str | None,
+    slug: str,
+    categories: dict[str, list[dict]],
+    provenance: list[dict] | None = None,
+    tombstones: list[dict] | None = None,
+) -> bool:
+    """Does the file at `path` already hold exactly this content?
+
+    A rewrite never reproduces the same bytes - `exported_at` moves and DuckDB
+    lays pages out afresh - so git would show a change after an export that
+    changed nothing. Rows are compared as they would be stored. False when the
+    file is absent or unreadable, which means "write it".
+    """
+    try:
+        held = read_snapshot(path)
+    except (SnapshotError, duckdb.Error):
+        return False
+    meta = held["meta"]
+    if (held["schema_version"], meta.get("project_id"), meta.get("slug")) != (
+        SNAPSHOT_SCHEMA_VERSION, project_id, slug,
+    ):
+        return False
+    return _content_key(categories, provenance, tombstones) == _content_key(
+        held["categories"], held["provenance"], held["tombstones"],
+    )
+
+
+def snapshot_has_news(
+    held: dict,
+    categories: dict[str, list[dict]],
+    provenance: list[dict],
+    tombstones: list[dict],
+) -> bool:
+    """Does the file (`read_snapshot`'s result) know something the store does not?
+
+    True after a pull: a row the store never had, a newer edit, a delete made
+    elsewhere, or audit entries from another machine. A file that is only OLDER
+    than the store holds no news. These are the same rules `apply_snapshot`
+    imports by, so importing settles it.
+    """
+    ours = {
+        m["id"]: _to_dt(m.get("updated_at"))
+        for items in categories.values() for m in items if m.get("id")
+    }
+    deleted = {
+        t["memory_id"]: _to_dt(t.get("deleted_at"))
+        for t in tombstones if t.get("memory_id")
+    }
+
+    def newer(a: datetime | None, b: datetime | None) -> bool:
+        return a is not None and (b is None or a > b)
+
+    for items in held["categories"].values():
+        for mem in items:
+            stamp = _to_dt(mem.get("updated_at"))
+            if mem["id"] in ours:
+                if newer(stamp, ours[mem["id"]]):
+                    return True
+            elif mem["id"] not in deleted or newer(stamp, deleted[mem["id"]]):
+                return True
+    for tomb in held["tombstones"]:
+        mid = tomb["memory_id"]
+        if mid in ours and not newer(ours[mid], _to_dt(tomb.get("deleted_at"))):
+            return True
+
+    def keys(entries: list[dict]) -> set[tuple]:
+        return {
+            (p.get("memory_id"), p.get("operation"), _to_dt(p.get("created_at")))
+            for p in entries
+        }
+
+    return not keys(held["provenance"]) <= keys(provenance)
+
+
+def _content_key(
+    categories: dict[str, list[dict]],
+    provenance: list[dict] | None,
+    tombstones: list[dict] | None,
+) -> tuple:
+    """The rows of a snapshot in a form that ignores order and equals itself
+    after a round trip through the file. Provenance has no key, so duplicates
+    are counted."""
+    memories = {}
+    for category, items in (categories or {}).items():
+        for mem in items or []:
+            if mem.get("id"):
+                row = _memory_row({"category": category, **mem})
+                memories[mem["id"]] = [
+                    _from_text(v, None) or None if c in _JSON_FIELDS else v
+                    for c, v in zip(_MEMORY_COLUMNS, row)
+                ]
+    trail = Counter(
+        (
+            p["memory_id"], p["operation"],
+            json.dumps(_from_text(_to_text(p.get("details")), None), sort_keys=True),
+            p.get("actor"), _to_dt(p.get("created_at")),
+        )
+        for p in provenance or []
+        if p.get("memory_id") and p.get("operation")
+    )
+    graves = {
+        t["memory_id"]: (
+            t.get("category"), t.get("title"), _to_dt(t.get("deleted_at")), t.get("actor"),
+        )
+        for t in tombstones or []
+        if t.get("memory_id")
+    }
+    return memories, trail, graves
 
 
 # ---------- read ----------
@@ -525,6 +653,13 @@ def read_snapshot(path: Path | str) -> dict:
     finally:
         conn.close()
 
+    if version < SNAPSHOT_UTC_VERSION:
+        categories = {
+            category: [local_dates_to_utc(m) for m in items]
+            for category, items in categories.items()
+        }
+        provenance = [local_dates_to_utc(p) for p in provenance]
+        tombstones = [local_dates_to_utc(t) for t in tombstones]
     return {
         "meta": meta,
         "schema_version": version,
@@ -577,7 +712,7 @@ def read_legacy_portable(path: Path | str) -> dict[str, list[dict]]:
 
     categories: dict[str, list[dict]] = {}
     for row in rows:
-        mem = _memory_dict(row)
+        mem = local_dates_to_utc(_memory_dict(row))
         mem["status"] = mem.get("status") or "active"
         categories.setdefault(mem["category"], []).append(mem)
     return categories
@@ -658,8 +793,32 @@ def merge_snapshots(
     ours, theirs, output = Path(ours), Path(theirs), Path(output)
     tmp = _private_tmp(output, ".merge.tmp")
 
+    upgraded: list[Path] = []
+
+    def in_utc(path: Path) -> Path:
+        """`path`, or a converted copy when it still holds local times: the
+        merge compares the two sides' dates in SQL, so both must be UTC."""
+        if not path.is_file() or path.stat().st_size == 0:
+            return path
+        try:
+            held = read_snapshot(path)
+        except SnapshotError:
+            return path  # the checks below name the problem
+        if held["schema_version"] >= SNAPSHOT_UTC_VERSION:
+            return path
+        copy = _private_tmp(output, ".utc.tmp")
+        upgraded.append(copy)
+        write_snapshot(
+            copy, project_id=held["meta"].get("project_id"),
+            slug=held["meta"].get("slug") or "", categories=held["categories"],
+            provenance=held["provenance"], tombstones=held["tombstones"],
+            exported_at=held["meta"].get("exported_at"),
+        )
+        return copy
+
     conn = _fresh_db(tmp)
     try:
+        ours, theirs = in_utc(ours), in_utc(theirs)
         if not _attach_read_only(conn, ours, "o"):
             raise SnapshotError(f"'ours' snapshot is missing or empty: {ours}")
         if not _attach_read_only(conn, theirs, "t"):
@@ -746,9 +905,9 @@ def merge_snapshots(
             "slug": meta_o.get("slug") or meta_t.get("slug"),
             "exported_at": max(
                 filter(None, [meta_o.get("exported_at"), meta_t.get("exported_at")]),
-                default=datetime.now().isoformat(timespec="seconds"),
+                default=datetime.now(timezone.utc).isoformat(timespec="seconds"),
             ),
-            "merged_at": datetime.now().isoformat(timespec="seconds"),
+            "merged_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         })
         review = _review(conn)
         review["project_id"] = pid_o or pid_t
@@ -775,6 +934,9 @@ def merge_snapshots(
         raise
     else:
         conn.close()
+    finally:
+        for copy in upgraded:
+            _discard(copy)
 
     if on_review is not None:
         try:

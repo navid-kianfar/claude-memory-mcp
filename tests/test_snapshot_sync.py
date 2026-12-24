@@ -187,6 +187,43 @@ class TestExport:
         manifest = json.loads((snap / MANIFEST_NAME).read_text())
         assert manifest["snapshot"] == SNAPSHOT_DB_NAME
         assert manifest["project_id"] == "uid-expo"
+        # It would differ on every machine and conflict on every pull.
+        assert "exported_at" not in manifest
+
+    def test_an_unchanged_store_leaves_every_file_untouched(
+        self, container, fake_daemon, tmp_path,
+    ):
+        """An export runs before each commit; rewriting equal content would
+        leave the tree modified straight after it."""
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        slug = _project(container, "same", repo)
+        _store(container, slug, "mandatory_rules", "R1", "always do this")
+        doomed = _store(container, slug, "decision", "D1", "we chose duckdb")
+        container.memory_service.delete(slug, doomed.id, hard=True)
+        sync_cli._export(str(repo))
+        before = {p.name: p.read_bytes() for p in _snap(repo).iterdir()}
+
+        sync_cli._export(str(repo))
+
+        assert {p.name: p.read_bytes() for p in _snap(repo).iterdir()} == before
+
+    def test_any_change_is_exported(self, container, fake_daemon, tmp_path):
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        slug = _project(container, "moved", repo)
+        kept = _store(container, slug, "decision", "D1", "we chose duckdb")
+        sync_cli._export(str(repo))
+
+        _store(container, slug, "mandatory_rules", "R1", "always do this")
+        sync_cli._export(str(repo))
+        assert "mandatory_rules" in read_snapshot(_snap(repo) / SNAPSHOT_DB_NAME)["categories"]
+
+        container.memory_service.delete(slug, kept.id, hard=True)
+        sync_cli._export(str(repo))
+        back = read_snapshot(_snap(repo) / SNAPSHOT_DB_NAME)
+        assert "decision" not in back["categories"]
+        assert [t["memory_id"] for t in back["tombstones"]] == [kept.id]
 
     def test_no_json_category_files_are_written(
         self, container, fake_daemon, tmp_path,
@@ -443,6 +480,144 @@ class TestRoundTrip:
 
         assert len(container.provenance_repo.all_for_project(src)) == before
         assert container.rules_service.get_rules(src).total == 1
+
+
+class TestExportAfterAPull:
+    """`git pull` replaces the file in the middle of a session, and only session
+    start used to import it: the next export wrote the store over the top and the
+    colleague's memories were gone from the next commit."""
+
+    @pytest.fixture
+    def pulled(self, container, fake_daemon, tmp_path):
+        """A project whose file is then rewritten as a pull would leave it."""
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        slug = _project(container, "pull", repo)
+        mine = _store(container, slug, "decision", "Mine", "we chose duckdb")
+        sync_cli._export(str(repo))
+        path = _snap(repo) / SNAPSHOT_DB_NAME
+
+        def pull(change):
+            held = read_snapshot(path)
+            change(held)
+            write_snapshot(
+                path, project_id=held["meta"]["project_id"], slug=slug,
+                categories=held["categories"], provenance=held["provenance"],
+                tombstones=held["tombstones"],
+            )
+
+        return repo, slug, mine, path, pull
+
+    def test_a_colleagues_new_memory_reaches_the_store_and_stays_in_the_file(
+        self, container, pulled,
+    ):
+        repo, slug, mine, path, pull = pulled
+        pull(lambda held: held["categories"].setdefault("mandatory_rules", []).append(
+            _legacy_memory("theirs", "mandatory_rules", "Theirs", "review first")))
+        later = _store(container, slug, "decision", "Later", "stored after the pull")
+
+        sync_cli._export(str(repo))
+
+        assert container.memory_repo.get_by_id(slug, "theirs") is not None
+        assert sync_cli._ids(read_snapshot(path)["categories"]) == {
+            mine.id, later.id, "theirs",
+        }
+
+    def test_an_edit_older_than_our_import_still_arrives(self, container, pulled):
+        """An imported row keeps its own date. Stamped with the import time, our
+        old copy would look newer than an edit made before we imported it."""
+        repo, slug, _, path, pull = pulled
+        theirs = _legacy_memory("theirs", "decision", "Theirs", "v1", "2026-01-01T10:00:00")
+        pull(lambda held: held["categories"]["decision"].append(theirs))
+        sync_cli._export(str(repo))
+
+        def edit(held):
+            row = next(m for m in held["categories"]["decision"] if m["id"] == "theirs")
+            row.update(content="v2", updated_at="2026-01-01T10:05:00")
+        pull(edit)
+        sync_cli._export(str(repo))
+
+        assert container.memory_repo.get_by_id(slug, "theirs").content == "v2"
+
+    def test_importing_leaves_the_pulled_file_as_it_was_committed(self, container, pulled):
+        """Otherwise every pull ends with an uncommitted snapshot."""
+        repo, slug, mine, path, pull = pulled
+
+        def change(held):
+            held["categories"]["decision"][0]["updated_at"] = "2099-01-01T00:00:00"
+            held["categories"]["decision"].append(
+                _legacy_memory("theirs", "decision", "Theirs", "x"))
+        pull(change)
+        before = path.read_bytes()
+
+        sync_cli._import(str(repo))
+        sync_cli._export(str(repo))
+
+        assert path.read_bytes() == before
+
+    def test_a_colleagues_newer_edit_wins(self, container, pulled):
+        repo, slug, mine, path, pull = pulled
+        pull(lambda held: held["categories"]["decision"][0].update(
+            content="we moved to sqlite", updated_at="2099-01-01T00:00:00"))
+
+        sync_cli._export(str(repo))
+
+        assert container.memory_repo.get_by_id(slug, mine.id).content == "we moved to sqlite"
+        assert read_snapshot(path)["categories"]["decision"][0]["content"] == "we moved to sqlite"
+
+    def test_a_colleagues_delete_is_not_undone(self, container, pulled):
+        repo, slug, mine, path, pull = pulled
+
+        def delete(held):
+            held["categories"].clear()
+            held["tombstones"].append({
+                "memory_id": mine.id, "category": "decision", "title": "Mine",
+                "deleted_at": "2099-01-01T00:00:00", "actor": "colleague"})
+        pull(delete)
+
+        sync_cli._export(str(repo))
+
+        assert container.memory_repo.get_by_id(slug, mine.id) is None
+        assert read_snapshot(path)["categories"] == {}
+
+    def test_a_stale_file_changes_nothing_here(self, container, pulled):
+        """The usual export: the store moved on, the file is simply older."""
+        repo, slug, mine, path, pull = pulled
+        container.memory_service.delete(slug, mine.id, hard=True)
+
+        sync_cli._export(str(repo))
+
+        assert container.memory_repo.get_by_id(slug, mine.id) is None
+        assert read_snapshot(path)["categories"] == {}
+
+    def test_a_failed_import_leaves_the_pulled_file_alone(
+        self, pulled, fake_daemon, monkeypatch,
+    ):
+        repo, _, _, path, pull = pulled
+        pull(lambda held: held["categories"].setdefault("decision", []).append(
+            _legacy_memory("theirs", "decision", "Theirs", "x")))
+        before = path.read_bytes()
+
+        def broken(url, method="GET", payload=None):
+            if url.endswith("/sync-import"):
+                raise OSError("daemon went away")
+            return fake_daemon(url, method, payload)
+        monkeypatch.setattr(sync_cli, "_daemon", broken)
+
+        with pytest.raises(OSError):
+            sync_cli._export(str(repo))
+        assert path.read_bytes() == before
+
+    def test_a_snapshot_from_a_newer_version_is_not_overwritten(
+        self, pulled, monkeypatch,
+    ):
+        repo, _, _, path, pull = pulled
+        before = path.read_bytes()
+        monkeypatch.setattr("memory_mcp.db.snapshot.SNAPSHOT_SCHEMA_VERSION", 0)
+
+        sync_cli._export(str(repo))
+
+        assert path.read_bytes() == before
 
 
 class TestJsonMigration:

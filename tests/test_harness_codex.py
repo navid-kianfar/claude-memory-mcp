@@ -131,6 +131,54 @@ class TestNotify:
             CodexHarness().install_hooks(remote_url="https://r.example.com")
 
 
+class TestShellHooks:
+    def _groups(self, codex_home):
+        return json.loads((codex_home / "hooks.json").read_text())["hooks"]["PreToolUse"]
+
+    def test_the_hook_is_written_and_the_trust_step_is_reported(self, codex_home):
+        report = CodexHarness().install_hooks()
+
+        (group,) = self._groups(codex_home)
+        assert group["matcher"] == "^Bash$"
+        assert group["hooks"][0]["command"].endswith("export-before-commit.sh")
+        assert any("/hooks" in a for a in report.actions)
+        (after,) = json.loads((codex_home / "hooks.json").read_text())["hooks"]["PostToolUse"]
+        assert after["hooks"][0]["command"].endswith("import-after-pull.sh")
+
+    def test_a_rerun_leaves_the_file_alone(self, codex_home):
+        """Codex drops its trust in a hook whose definition changed."""
+        CodexHarness().install_hooks()
+        before = (codex_home / "hooks.json").read_bytes()
+
+        report = CodexHarness().install_hooks()
+
+        assert (codex_home / "hooks.json").read_bytes() == before
+        assert not any("/hooks and" in a for a in report.actions)
+
+    def test_the_users_hooks_are_kept_and_a_stale_entry_is_replaced(self, codex_home):
+        theirs = {"matcher": "Bash", "hooks": [{"type": "command", "command": "mine.sh"}]}
+        stale = {"matcher": "Bash", "hooks": [
+            {"type": "command", "command": "/old/export-before-commit.sh"}]}
+        stop = [{"hooks": [{"type": "command", "command": "bye.sh"}]}]
+        (codex_home / "hooks.json").write_text(json.dumps(
+            {"hooks": {"PreToolUse": [theirs, stale], "Stop": stop}}))
+
+        CodexHarness().install_hooks()
+
+        groups = self._groups(codex_home)
+        assert groups[0] == theirs and len(groups) == 2
+        assert "/old/" not in json.dumps(groups)
+        assert json.loads((codex_home / "hooks.json").read_text())["hooks"]["Stop"] == stop
+
+    @pytest.mark.parametrize("text", ["{ not json", '{"hooks": []}', "[]"])
+    def test_a_file_we_cannot_read_is_left_alone(self, codex_home, text):
+        (codex_home / "hooks.json").write_text(text)
+
+        CodexHarness().install_hooks()
+
+        assert (codex_home / "hooks.json").read_text() == text
+
+
 class TestTheWrapper:
     def test_wrapper_hands_cwd_to_session_end(self, codex_home, tmp_path):
         """The real script, fired the way Codex fires notify."""

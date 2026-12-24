@@ -874,6 +874,26 @@ def _asoode_import(params, body, query):
     return container.task_bridge.import_all(params["slug"])
 
 
+def _asoode_bulk_sync(params, body, query):
+    """POST {link_id?: int, task_ids?: [str], apply?: bool} -> the bulk sync report.
+
+    Dry run unless `apply` is true. The slug in the path names the project the
+    import writes for; the body cannot name another.
+    """
+    link_id = body.get("link_id")
+    if link_id is not None and (isinstance(link_id, bool) or not isinstance(link_id, int)):
+        raise ValueError("link_id must be an integer")
+    task_ids = body.get("task_ids")
+    if task_ids is not None and (
+        not isinstance(task_ids, list) or not all(isinstance(t, str) for t in task_ids)
+    ):
+        raise ValueError("task_ids must be a list of task ids")
+    return container.task_bridge.bulk_sync(
+        params["slug"], link_id=link_id, task_ids=task_ids,
+        apply=body.get("apply") is True,
+    )
+
+
 def _asoode_sync_status(params, body, query):
     """GET the project's board sync state.
 
@@ -1679,6 +1699,7 @@ def build_routes() -> list:
         Route("/api/projects/{slug}/asoode/link", _api(_asoode_link), methods=["POST"]),
         Route("/api/projects/{slug}/asoode/push", _api(_asoode_push), methods=["POST"]),
         Route("/api/projects/{slug}/asoode/import", _api(_asoode_import), methods=["POST"]),
+        Route("/api/projects/{slug}/asoode/bulk-sync", _api(_asoode_bulk_sync), methods=["POST"]),
         Route("/api/projects/{slug}/asoode/sync", _api(_asoode_sync_status), methods=["GET"]),
         Route("/api/projects/{slug}/asoode/pause", _api(_asoode_pause), methods=["POST"]),
         Route("/api/projects/{slug}/asoode/resume", _api(_asoode_resume), methods=["POST"]),

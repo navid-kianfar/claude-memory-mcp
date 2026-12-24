@@ -598,6 +598,45 @@ def memory_asoode_push(project: str | None = None, include_done: bool = True) ->
 
 
 @extended_tool()
+def memory_asoode_bulk_sync(
+    project: str,
+    link_id: int | None = None,
+    task_ids: list[str] | None = None,
+    apply: bool = False,
+) -> dict:
+    """Sync one linked asoode board in ONE bulk import, keeping the real dates.
+
+    DRY RUN BY DEFAULT: builds the bundle and has asoode validate it, writing
+    nothing. Read `errors`, `warnings`, `card_changes` and `skipped`, then
+    pass apply=True to import. `project` is required: this writes to a board.
+
+    Cards already on the board are ADOPTED (updated in place, never copied):
+    each starts from the board's current values and gets this project's
+    title, description, priority, dates, estimate, state and column, labels,
+    assignee, role label, createdAt, doneAt and archive - so nothing held only
+    on the board is wiped. Unsent comments and closed time entries go in with
+    their original timestamps and are then marked sent, and the outbox rows
+    the import covered are resolved.
+
+    LEFT OUT: tasks with no card yet (the live mirror creates them), comments
+    and time already sent, running clocks. A card archived on the board stays
+    archived. REFUSED, naming the card: seasons, custom field values, group
+    members, and any board where an asoode workflow can add blockers or
+    relations - a bundle would clear those and asoode cannot read them back.
+
+    `link_id` picks the board (memory_asoode_links; default board when
+    omitted). `task_ids` narrows it to some tasks - try one first. Refused
+    while sync is paused.
+    """
+    def _run():
+        slug = _resolve(project)
+        return container.task_bridge.bulk_sync(
+            slug, link_id=link_id, task_ids=task_ids, apply=apply,
+        )
+    return _safe(_run)
+
+
+@extended_tool()
 def memory_asoode_reconcile(project: str | None = None) -> dict:
     """Pull tasks added on the board that are not in the local list yet.
 

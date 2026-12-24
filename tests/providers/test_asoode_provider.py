@@ -14,7 +14,7 @@ import pytest
 from memory_mcp.asoode_client import AsoodeError
 from memory_mcp.providers import AsoodeProvider, ProviderError
 from memory_mcp.providers.asoode import (
-    _CAPABILITIES, LABEL_PALETTE, ROLE_COLORS, _utc_iso, role_color,
+    _CAPABILITIES, LABEL_PALETTE, ROLE_COLORS, utc_iso, role_color,
 )
 from tests.providers.conformance import ProviderConformance
 
@@ -671,17 +671,17 @@ class TestInstantsAreSentAsUTC:
             naive.astimezone().astimezone(timezone.utc)
             .isoformat().replace("+00:00", "Z")
         )
-        assert _utc_iso(naive) == expected
-        assert _utc_iso(naive).endswith("Z")
+        assert utc_iso(naive) == expected
+        assert utc_iso(naive).endswith("Z")
 
     def test_an_aware_instant_is_normalised_not_shifted(self):
         from datetime import datetime, timezone
 
         aware = datetime(2026, 9, 5, 21, 9, 36, tzinfo=timezone.utc)
-        assert _utc_iso(aware) == "2026-09-05T21:09:36Z"
+        assert utc_iso(aware) == "2026-09-05T21:09:36Z"
 
     def test_a_string_passes_through(self):
-        assert _utc_iso("2026-09-05T21:09:36Z") == "2026-09-05T21:09:36Z"
+        assert utc_iso("2026-09-05T21:09:36Z") == "2026-09-05T21:09:36Z"
 
     def test_log_time_sends_utc(self):
         from datetime import datetime, timezone

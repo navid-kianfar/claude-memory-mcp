@@ -11,6 +11,7 @@
   memory-mcp asoode boards                 list boards you can attach to
   memory-mcp asoode attach <slug> --ref R  link an EXISTING board
   memory-mcp asoode import <slug>          pull board tasks into the local list
+  memory-mcp asoode bulk-sync <slug>       one bulk import of a board (dry run; --apply)
   memory-mcp asoode open [slug]            open the board, already signed in
   memory-mcp asoode pause <slug>           stop board sync; local changes queue up
   memory-mcp asoode resume <slug>          restart it and send the queue in one go
@@ -45,7 +46,7 @@ _CLI_ERRORS = (AsoodeConfigError, AsoodeError, MemoryMCPError)
 USAGE = (
     "Usage: memory-mcp asoode "
     "[status|set-pat|clear-pat|set-url|reset-url|check|link|attach|boards|push|import"
-    "|open|pause|resume]"
+    "|bulk-sync|open|pause|resume]"
 )
 
 
@@ -147,6 +148,64 @@ def _sync_local(action: str, slug: str, **kwargs):
             return service.resume(slug, wait_seconds=None)
         return service.status(slug)
     return _local
+
+
+#: An applied bulk sync waits for asoode's import job, which can take minutes.
+BULK_SYNC_TIMEOUT_SECONDS = 900.0
+
+
+def _bulk_sync_via_daemon(ns) -> dict:
+    """Ask the daemon: the sync writes the project's database, which it holds.
+
+    There is no in-process fallback. Run here it would open the project's
+    database itself, and a daemon started meanwhile would be refused the lock.
+    """
+    from memory_mcp import daemon_client
+
+    payload = {"link_id": ns.link_id, "task_ids": ns.task_ids, "apply": ns.apply}
+    try:
+        return daemon_client.call(
+            f"/api/projects/{ns.slug}/asoode/bulk-sync", "POST", payload,
+            timeout=BULK_SYNC_TIMEOUT_SECONDS,
+        )
+    except daemon_client.DaemonUnavailable as e:
+        # Also what a timeout looks like, so an applied import may still be
+        # running in the daemon: say so rather than inviting a blind retry.
+        print(f"The memory-mcp daemon did not answer ({e}). If it is not running, "
+              "start it and try again; if it is, an applied import may still be "
+              "finishing - run the dry run to see where the board stands.",
+              file=sys.stderr)
+        raise SystemExit(1) from e
+    except daemon_client.DaemonError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        raise SystemExit(1) from e
+
+
+def _print_bulk_sync(result: dict) -> None:
+    applied = result.get("applied")
+    print(f"{result.get('board')} ({result.get('work_package_id')}): "
+          f"{'IMPORTED' if applied else 'dry run'}")
+    counts = result.get("bundle_counts") or {}
+    print("  bundle: " + ", ".join(f"{k} {v}" for k, v in counts.items()))
+    print(f"  asoode: valid={result.get('valid')} adopted={result.get('adopted_refs')} "
+          f"existing={result.get('existing_refs')}")
+    changes = result.get("card_changes") or {}
+    if changes:
+        print("  card changes: " + ", ".join(f"{k} {v}" for k, v in sorted(changes.items())))
+    skipped = {k: v for k, v in (result.get("skipped") or {}).items() if v}
+    if skipped:
+        print("  left out: " + ", ".join(f"{k} {v}" for k, v in sorted(skipped.items())))
+    for issue in result.get("errors") or ():
+        print(f"  ERROR {issue.get('code')} {issue.get('path')}: {issue.get('message')}",
+              file=sys.stderr)
+    for issue in result.get("warnings") or ():
+        print(f"  warning {issue.get('code')} {issue.get('path')}: {issue.get('message')}")
+    if result.get("stamped"):
+        print("  recorded: " + ", ".join(f"{k} {v}" for k, v in result["stamped"].items()))
+    if result.get("reason"):
+        print(f"  {result['reason']}", file=sys.stderr)
+    if result.get("errors") or (result.get("reason") and not applied):
+        raise SystemExit(1)
 
 
 def _read_token(from_stdin: bool) -> str:
@@ -419,6 +478,18 @@ def main(argv: list[str]) -> None:
                     print(f"  {b['board']}: +{b['counts']['created']} ~{b['counts']['updated']}")
             for f in result["failed"]:
                 print(f"  FAILED {f['board']}: {f['error']}", file=sys.stderr)
+
+        elif cmd == "bulk-sync":
+            p = argparse.ArgumentParser(prog="memory-mcp asoode bulk-sync")
+            p.add_argument("slug")
+            p.add_argument("--link", dest="link_id", type=int, default=None,
+                           help="the linked board's id (default: the default board)")
+            p.add_argument("--task", dest="task_ids", action="append", default=None,
+                           metavar="TASK_ID", help="only this task (repeatable)")
+            p.add_argument("--apply", action="store_true",
+                           help="import for real; without it asoode only validates")
+            ns = p.parse_args(rest)
+            _print_bulk_sync(_bulk_sync_via_daemon(ns))
 
         elif cmd == "open":
             p = argparse.ArgumentParser(prog="memory-mcp asoode open")

@@ -173,7 +173,7 @@ ROLE_COLORS: dict[str, str] = {
 }
 
 
-def _utc_iso(value) -> str:
+def utc_iso(value) -> str:
     """An instant asoode will read as the instant we meant.
 
     asoode stores what it is sent and hands it back with a `Z`, so a NAIVE
@@ -372,7 +372,7 @@ class AsoodeProvider:
         for local, remote in (("begin_at", "beginAt"), ("end_at", "endAt"), ("due_at", "dueAt")):
             value = fields.get(local)
             if value is not None:
-                dates[remote] = _utc_iso(value)
+                dates[remote] = utc_iso(value)
         if dates:
             self.client.set_dates(task_id, **dates)
         if "estimated_minutes" in fields:
@@ -429,9 +429,9 @@ class AsoodeProvider:
         sent - a local assignee asoode does not know is not a failure.
         """
         members = self._members(container_id) if (assignee or previous) else []
-        wanted = _match_member(members, assignee) if assignee else None
+        wanted = match_member(members, assignee) if assignee else None
         if previous:
-            old = _match_member(members, previous)
+            old = match_member(members, previous)
             if old and old != wanted:
                 with contextlib.suppress(AsoodeError):
                     self.client.remove_task_member(task_id, old)
@@ -459,23 +459,7 @@ class AsoodeProvider:
         if not project_id:
             return []
         project = self.client.fetch_project(project_id) or {}
-        people = []
-        for member in project.get("members") or []:
-            if member.get("isGroup"):
-                continue
-            user = member.get("user") or member.get("member") or {}
-            record_id = member.get("recordId") or user.get("id")
-            if not record_id:
-                continue
-            people.append({
-                "id": record_id,
-                "email": user.get("email"),
-                "username": user.get("username"),
-                "name": " ".join(
-                    part for part in (user.get("firstName"), user.get("lastName")) if part
-                ),
-            })
-        return people
+        return project_people(project)
 
     def attach(self, task_id: str, filename: str, content: bytes,
                content_type: str | None = None) -> None:
@@ -645,7 +629,7 @@ class AsoodeProvider:
         """
         # Naive-local here asked asoode for changes since an instant in the
         # FUTURE on any machine east of UTC, which silently skipped them.
-        since_iso = _utc_iso(since)
+        since_iso = utc_iso(since)
         containers: set[str] = set()
         cursor: str | None = None
         watermark: str | None = None
@@ -698,8 +682,8 @@ class AsoodeProvider:
         """asoode takes ISO instants; a datetime is what the local store holds."""
         self.client.spend_time(
             task_id,
-            _utc_iso(begin),
-            _utc_iso(end) if end else None,
+            utc_iso(begin),
+            utc_iso(end) if end else None,
         )
 
     def time_entries(self, task_id: str) -> tuple[RemoteTimeEntry, ...]:
@@ -795,7 +779,7 @@ def _parse_instant(value) -> datetime:
     """An instant from asoode, timezone-aware.
 
     asoode answers in UTC with a `Z`. A value with no offset at all is read as
-    UTC too, because that is what asoode stores - the inverse of `_utc_iso`.
+    UTC too, because that is what asoode stores - the inverse of `utc_iso`.
     An unreadable one raises: guessing a clock would put the stretch on the
     wrong day, and nothing downstream could tell.
     """
@@ -810,7 +794,30 @@ def _parse_instant(value) -> datetime:
     return parsed
 
 
-def _match_member(members: list[dict], text: str | None) -> str | None:
+def project_people(project: dict) -> list[dict]:
+    """The people of a `POST /projects/:id/fetch` answer: {id, email, username,
+    name} per user member. Group members are left out - they are not a person
+    a task can be assigned to by name."""
+    people = []
+    for member in project.get("members") or []:
+        if member.get("isGroup"):
+            continue
+        user = member.get("user") or member.get("member") or {}
+        record_id = member.get("recordId") or user.get("id")
+        if not record_id:
+            continue
+        people.append({
+            "id": record_id,
+            "email": user.get("email"),
+            "username": user.get("username"),
+            "name": " ".join(
+                part for part in (user.get("firstName"), user.get("lastName")) if part
+            ),
+        })
+    return people
+
+
+def match_member(members: list[dict], text: str | None) -> str | None:
     """The recordId whose id, email, username or full name equals `text`."""
     wanted = (text or "").strip().lower()
     if not wanted:

@@ -294,6 +294,17 @@ SAME_STRETCH_TOLERANCE = timedelta(seconds=1)
 _MILLISECONDS_PER_MINUTE = 60_000
 
 
+#: Bulk sync bounds. Every read is capped; past a cap the sync refuses and asks
+#: for `task_ids` rather than syncing part of a board's history.
+BULK_TASK_LIMIT = 5000
+BULK_ROW_LIMIT = 50_000
+BULK_OUTBOX_LIMIT = 2000
+
+#: How long a bulk import is waited for, and how often its job is read.
+BULK_JOB_DEADLINE_SECONDS = 600
+BULK_POLL_SECONDS = 1.5
+
+
 @dataclass(frozen=True)
 class TimeImportPlan:
     """What one time import writes: the board's stretches that are new here, and
@@ -474,6 +485,8 @@ class TaskBridge:
         # broadcast of our own change. asoode does no actor exclusion and drops
         # the actor id before the client sees it, so the writer has to say.
         self.echo = EchoLog()
+        # Seconds between reads of a running bulk import job; a test sets 0.
+        self.bulk_poll_seconds = BULK_POLL_SECONDS
 
     def _flush_lock(self, slug: str) -> threading.Lock:
         with self._locks_guard:
@@ -2533,4 +2546,226 @@ class TaskBridge:
             "failed": failed,
             "counts": {"pushed": len(pushed), "failed": len(failed),
                        "considered": len(listing.tasks)},
+        }
+
+    # ---------- bulk import ----------
+
+    def bulk_sync(
+        self, slug: str, *, link_id: int | None = None,
+        task_ids: Sequence[str] | None = None, apply: bool = False,
+    ) -> dict:
+        """Sync one linked board in ONE asoode import, with the real dates.
+
+        Dry run by default: the bundle is built from the board as it is now
+        plus what this project owns, and asoode's `/import/validate` judges it
+        without writing anything. `apply=True` validates again, refuses on any
+        error, imports, waits for the job, and then records locally what the
+        import carried - comments and time as mirrored, the cards' states as
+        pushed, and the outbox rows whose effect it wrote as resolved - so the
+        live mirror sends none of it a second time.
+
+        `task_ids` narrows it to some tasks, for trying one card first. See
+        services/asoode_bulk.py for what is adopted, what is refused and what
+        is left to the outbox.
+        """
+        if self.is_paused(slug):
+            raise SyncPausedError(slug)
+        link = self._bulk_link(slug, link_id)
+        client = self._bulk_client(link)
+        if not apply:
+            plan, validation = self._bulk_plan(slug, link, client, task_ids)
+            return self._bulk_report(slug, link, plan, validation)
+        # The flusher must not send a comment, a stretch or a state while the
+        # bundle carrying it is in flight, or the board gets it twice.
+        with self._flush_lock(slug):
+            if self.is_paused(slug):
+                raise SyncPausedError(slug)
+            plan, validation = self._bulk_plan(slug, link, client, task_ids)
+            report = self._bulk_report(slug, link, plan, validation)
+            if report["errors"] or not report["valid"]:
+                return {**report, "reason": "asoode's validation reported errors; "
+                        "nothing was imported"}
+            if not plan.counts["tasks"]:
+                return {**report, "reason": "no card on this board to sync"}
+            for card_id in plan.remote_card_ids:
+                self.echo.note(card_id)
+            job = self._bulk_run(client, plan.bundle)
+            return self._bulk_settle(slug, link, plan, report, job)
+
+    def _bulk_link(self, slug: str, link_id: int | None) -> dict:
+        if link_id is not None:
+            return self._own_link(slug, link_id)
+        link = get_default_project_link(slug)
+        if link is None:
+            raise LinkNotFoundError(f"'{slug}' has no default linked board")
+        return link
+
+    def _bulk_client(self, link: dict):
+        """The asoode client behind a link. The import route is asoode's own."""
+        provider = self.provider_for(link)
+        if provider.name != "asoode":
+            raise ProviderError(
+                f"bulk sync is an asoode import; this board is on {provider.name}"
+            )
+        return provider.client
+
+    def _bulk_plan(self, slug: str, link: dict, client, task_ids) -> tuple:
+        from memory_mcp.services import asoode_bulk
+
+        local = self._bulk_local(slug, link, task_ids)
+        workflows = client.list_workflows()
+        asoode_bulk.refuse_unreadable_sets(workflows, link["remote_project_id"])
+        card_ids = [local.remote_ids[task.id] for task in local.tasks]
+        remote = asoode_bulk.read_remote_board(client, link, card_ids)
+        plan = asoode_bulk.build_plan(local, remote)
+        validation = client.import_validate(plan.bundle)
+        return plan, validation
+
+    def _bulk_local(self, slug: str, link: dict, task_ids):
+        """Everything local one bulk sync of this board may carry."""
+        from memory_mcp.services.asoode_bulk import BulkSyncRefused, LocalBoard
+
+        if self._outbox is None:
+            raise ProviderError("bulk sync needs the outbox, and this bridge has none")
+        listing = self._tasks.list_tasks(
+            slug,
+            TaskFilter(include_done=True, include_archived=True, include_subtasks=True),
+            limit=BULK_TASK_LIMIT,
+        )
+        if listing.total > BULK_TASK_LIMIT:
+            raise BulkSyncRefused(
+                f"'{slug}' has {listing.total} tasks, more than one bulk sync reads "
+                f"({BULK_TASK_LIMIT}); pass task_ids to sync part of it"
+            )
+        wanted = set(task_ids) if task_ids else None
+        in_scope = [t for t in listing.tasks if wanted is None or t.id in wanted]
+        remote_ids = self._outbox.link_remote_ids(slug, link["id"])
+        adopted = tuple(t for t in in_scope if t.id in remote_ids)
+        new_ids = tuple(
+            t.id for t in in_scope
+            if t.id not in remote_ids and (self._route_or_none(slug, t) or {}).get("id")
+            == link["id"]
+        )
+        ids = [t.id for t in adopted]
+        depth = self._outbox.depth(slug)
+        if depth > BULK_OUTBOX_LIMIT:
+            raise BulkSyncRefused(
+                f"the outbox holds {depth} rows; let the mirror drain it below "
+                f"{BULK_OUTBOX_LIMIT} first"
+            )
+        rows = self._outbox.pending(slug, BULK_OUTBOX_LIMIT)
+        if depth and not rows:
+            raise BulkSyncRefused("the outbox holds rows its read cannot return")
+        adopted_ids = set(ids)
+        try:
+            comments = self._outbox.comments_for_tasks(slug, ids, BULK_ROW_LIMIT)
+            time_entries = self._outbox.time_entries_for_tasks(slug, ids, BULK_ROW_LIMIT)
+        except RuntimeError as e:
+            raise BulkSyncRefused(str(e)) from e
+        return LocalBoard(
+            link=link,
+            tasks=adopted,
+            remote_ids={t.id: remote_ids[t.id] for t in adopted},
+            comments=comments,
+            time_entries=time_entries,
+            outbox_rows=tuple(row for row in rows if row["task_id"] in adopted_ids),
+            new_task_ids=new_ids,
+        )
+
+    def _route_or_none(self, slug: str, task) -> dict | None:
+        try:
+            return self.route(slug, task)
+        except ProviderError:
+            return None
+
+    def _bulk_report(self, slug: str, link: dict, plan, validation: dict) -> dict:
+        from memory_mcp.services.asoode_bulk import issue_summary
+
+        return {
+            "slug": slug,
+            "link_id": link["id"],
+            "board": link.get("label"),
+            "work_package_id": link["remote_work_package_id"],
+            "applied": False,
+            "bundle_counts": plan.counts,
+            "valid": bool(validation.get("valid")),
+            "counts": validation.get("counts") or {},
+            "adopted_refs": validation.get("adoptedRefs", 0),
+            "existing_refs": validation.get("existingRefs", 0),
+            "unknown_users": list(validation.get("unknownUsers") or ()),
+            "errors": issue_summary(validation.get("errors") or ()),
+            "warnings": issue_summary(validation.get("warnings") or ()),
+            "skipped": {key: len(value) for key, value in plan.skipped.items()},
+            "card_changes": dict(plan.changes),
+            "new_tasks_note": (
+                "Tasks with no card yet are left to the live mirror: an import "
+                "cannot set the externalRef it finds cards by."
+            ),
+        }
+
+    def _bulk_run(self, client, bundle: dict) -> dict:
+        """Start the import and wait for it to finish or the deadline to pass."""
+        import time
+
+        from memory_mcp.services.asoode_bulk import JOB_FAILED, JOB_SUCCEEDED
+
+        job = client.import_start(bundle)
+        deadline = time.monotonic() + BULK_JOB_DEADLINE_SECONDS
+        while job.get("status") not in (JOB_SUCCEEDED, JOB_FAILED):
+            if time.monotonic() >= deadline:
+                return job
+            time.sleep(self.bulk_poll_seconds)
+            job = client.import_job(job["id"])
+        return job
+
+    def _bulk_settle(self, slug: str, link: dict, plan, report: dict, job: dict) -> dict:
+        """Record what a finished job wrote; report a failed or unfinished one."""
+        from memory_mcp.repositories.task_repository import BulkImportStamp
+        from memory_mcp.services.asoode_bulk import JOB_FAILED, JOB_SUCCEEDED, issue_summary
+
+        job_view = {key: job.get(key) for key in ("id", "status", "phase", "processed", "total")}
+        status = job.get("status")
+        if status == JOB_FAILED:
+            return {**report, "job": job_view, "reason": job.get("error") or "the import failed"}
+        if status != JOB_SUCCEEDED:
+            # Nothing is stamped: the job may still land. A re-run is safe -
+            # every ref is stable, so asoode updates what it already wrote.
+            return {**report, "job": job_view, "reason": (
+                f"the import had not finished after {BULK_JOB_DEADLINE_SECONDS}s; "
+                "nothing was recorded locally. Re-run the bulk sync once asoode "
+                "reports the job finished."
+            )}
+        result = job.get("result") or {}
+        refs = result.get("refs") or {}
+        task_refs = refs.get("task") or {}
+        time_refs = refs.get("timeSpent") or {}
+        mismatched = [
+            task_id for task_id, card_id in plan.adopted_cards
+            if task_refs.get(task_id, card_id) != card_id
+        ]
+        if mismatched:
+            logger.warning("bulk import mapped %d task ref(s) to other cards: %s",
+                           len(mismatched), ", ".join(mismatched))
+        stamp = BulkImportStamp(
+            link_id=link["id"],
+            comment_ids=plan.comment_ids,
+            time_entries=tuple((entry_id, time_refs.get(entry_id)) for entry_id in plan.new_time_ids),
+            task_states=plan.task_states,
+        )
+        self._outbox.stamp_bulk_import(slug, stamp)
+        dropped = self._outbox.resolve_many(slug, plan.outbox_row_ids)
+        return {
+            **report,
+            "applied": True,
+            "job": job_view,
+            "result_counts": result.get("counts") or {},
+            "result_warnings": issue_summary(result.get("warnings") or ()),
+            "invited_users": list(result.get("invitedUsers") or ()),
+            "stamped": {
+                "tasks": len(plan.task_states),
+                "comments": len(plan.comment_ids),
+                "time_entries": len(plan.new_time_ids),
+                "outbox_rows_resolved": dropped,
+            },
+            "ref_mismatches": mismatched,
         }

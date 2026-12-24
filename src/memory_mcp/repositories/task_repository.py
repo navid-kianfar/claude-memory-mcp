@@ -1546,6 +1546,68 @@ STAMP_MATCHED_TIME_SQL = """
 """
 
 
+# The bulk import's reads: every comment and time entry of the tasks one bulk
+# sync covers, in one query each. Bounded; a caller that gets the limit back
+# refuses rather than syncing part of a task's history.
+BULK_COMMENTS_SQL = """
+    SELECT id, task_id, body, kind, author, created_at, mirrored_at
+    FROM task_comments
+    WHERE list_contains(?, task_id)
+    ORDER BY task_id, created_at
+    LIMIT ?
+"""
+
+BULK_TIME_ENTRIES_SQL = """
+    SELECT id, task_id, begin_at, end_at, manual, mirrored_at, remote_id
+    FROM task_time_entries
+    WHERE list_contains(?, task_id)
+    ORDER BY task_id, begin_at
+    LIMIT ?
+"""
+
+# What a finished bulk import wrote, stamped in one transaction. A comment it
+# carried is mirrored; a time entry it carried is mirrored and gets the id the
+# board gave it; a card it adopted now holds the local state.
+STAMP_BULK_COMMENTS_SQL = """
+    UPDATE task_comments SET mirrored_at = ?
+    WHERE list_contains(?, id) AND mirrored_at IS NULL
+"""
+
+STAMP_BULK_TIME_SQL = """
+    UPDATE task_time_entries
+    SET mirrored_at = COALESCE(task_time_entries.mirrored_at, $1),
+        remote_id = COALESCE(task_time_entries.remote_id, sent.remote_id)
+    FROM (
+        SELECT unnest($2::VARCHAR[]) AS id, unnest($3::VARCHAR[]) AS remote_id
+    ) AS sent
+    WHERE task_time_entries.id = sent.id
+"""
+
+STAMP_BULK_STATES_SQL = """
+    UPDATE task_sync
+    SET last_pushed_state = pushed.state, updated_at = $1
+    FROM (
+        SELECT unnest($2::VARCHAR[]) AS task_id, unnest($3::VARCHAR[]) AS state
+    ) AS pushed
+    WHERE task_sync.task_id = pushed.task_id AND task_sync.link_id = $4
+"""
+
+RESOLVE_MANY_SQL = "DELETE FROM task_outbox WHERE list_contains(?, id) RETURNING id"
+
+
+@dataclass(frozen=True)
+class BulkImportStamp:
+    """What a successful bulk import carried, to be recorded locally.
+
+    `time_entries` pairs a local entry id with the board's id for it (None when
+    the job did not report one)."""
+
+    link_id: int
+    comment_ids: tuple[str, ...]
+    time_entries: tuple[tuple[str, str | None], ...]
+    task_states: tuple[tuple[str, str], ...]
+
+
 @dataclass(frozen=True)
 class SyncedTimeTotal:
     """A card on one board, the local task it is, and the closed work (in
@@ -1956,6 +2018,102 @@ class OutboxRepository:
             inserted = _insert_imported_time(conn, imported, now)
             _stamp_matched_time(conn, matched, now)
         return inserted
+
+    # ---------- the bulk import ----------
+
+    def link_remote_ids(self, project: str, link_id: int) -> dict[str, str]:
+        """Every local task that has a card on this link, -> that card's id."""
+        with connect(project) as conn:
+            rows = conn.execute(
+                "SELECT task_id, remote_task_id FROM task_sync "
+                "WHERE link_id = ? AND remote_task_id IS NOT NULL",
+                [link_id],
+            ).fetchall()
+        return {row[0]: row[1] for row in rows}
+
+    def comments_for_tasks(
+        self, project: str, task_ids: Sequence[str], limit: int,
+    ) -> tuple[dict, ...]:
+        """Every comment of these tasks, mirrored or not, oldest first per task.
+
+        Raises past `limit`: a bulk sync that saw part of the comments would
+        leave the rest to the outbox and could not say which went where.
+        """
+        if not task_ids:
+            return ()
+        with connect(project) as conn:
+            rows = conn.execute(BULK_COMMENTS_SQL, [list(task_ids), limit + 1]).fetchall()
+        if len(rows) > limit:
+            raise RuntimeError(
+                f"more than {limit} comments to sync in {project} - "
+                "sync fewer tasks at a time"
+            )
+        return tuple(
+            {
+                "id": row[0], "task_id": row[1], "body": row[2],
+                "kind": row[3] or "note", "author": row[4],
+                "created_at": row[5], "mirrored_at": row[6],
+            }
+            for row in rows
+        )
+
+    def time_entries_for_tasks(
+        self, project: str, task_ids: Sequence[str], limit: int,
+    ) -> tuple[dict, ...]:
+        """Every time entry of these tasks, running ones included. Raises past
+        `limit`, for the reason comments_for_tasks does."""
+        if not task_ids:
+            return ()
+        with connect(project) as conn:
+            rows = conn.execute(BULK_TIME_ENTRIES_SQL, [list(task_ids), limit + 1]).fetchall()
+        if len(rows) > limit:
+            raise RuntimeError(
+                f"more than {limit} time entries to sync in {project} - "
+                "sync fewer tasks at a time"
+            )
+        return tuple(
+            {
+                "id": row[0], "task_id": row[1], "begin_at": row[2],
+                "end_at": row[3], "manual": bool(row[4]),
+                "mirrored_at": row[5], "remote_id": row[6],
+            }
+            for row in rows
+        )
+
+    def stamp_bulk_import(self, project: str, stamp: BulkImportStamp) -> None:
+        """Record what a successful bulk import carried, in one transaction, so
+        the outbox never sends any of it a second time."""
+        from datetime import timezone
+
+        now = datetime.now(timezone.utc)
+        entry_ids = [entry_id for entry_id, _ in stamp.time_entries]
+        remote_ids = [remote_id for _, remote_id in stamp.time_entries]
+        task_ids = [task_id for task_id, _ in stamp.task_states]
+        states = [state for _, state in stamp.task_states]
+        with transaction(project) as conn:
+            if stamp.comment_ids:
+                conn.execute(STAMP_BULK_COMMENTS_SQL, [now, list(stamp.comment_ids)])
+            if entry_ids:
+                conn.execute(STAMP_BULK_TIME_SQL, [now, entry_ids, remote_ids])
+            if task_ids:
+                conn.execute(STAMP_BULK_STATES_SQL, [now, task_ids, states, stamp.link_id])
+
+    def resolve_many(self, project: str, row_ids: Sequence[str]) -> int:
+        """Drop several mirrored rows in one statement. Returns how many went.
+
+        Checked like `resolve`: a row the full read still holds afterwards is
+        resolved on its own, which rebuilds a damaged table and retries.
+        """
+        if not row_ids:
+            return 0
+        wanted = list(row_ids)
+        with connect(project) as conn:
+            deleted = conn.execute(RESOLVE_MANY_SQL, [wanted]).fetchall()
+            remaining = {r[0] for r in conn.execute("SELECT id FROM task_outbox").fetchall()}
+        _forget_depth(project)
+        for row_id in remaining.intersection(wanted):
+            self.resolve(project, row_id)
+        return len(deleted) + len(remaining.intersection(wanted))
 
     # ---------- the local task -> remote task map ----------
 

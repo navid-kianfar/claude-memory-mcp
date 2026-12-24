@@ -90,6 +90,10 @@ WORK_PACKAGE_OPTIONS = {
     "include_sub_tasks": "includeSubTasks",
 }
 
+# The import routes carry a whole board in one body and validate it against
+# the database before answering, so they get far longer than a card call.
+IMPORT_TIMEOUT = 120.0
+
 # How a server that predates the lean options refuses them: a 400/422 from the
 # validation pipe, or a 2xx envelope carrying status 7 (Validation).
 VALIDATION_HTTP_STATUSES = frozenset({400, 422})
@@ -182,14 +186,15 @@ class AsoodeClient:
 
     # ---------- transport ----------
 
-    def _post(self, path: str, body: dict | None = None) -> Any:
+    def _post(self, path: str, body: dict | None = None, *,
+              timeout: float | None = None) -> Any:
         headers = {
             "Authorization": f"Bearer {self._token}",
             "Content-Type": "application/json",
             "Accept": "application/json",
         }
         try:
-            with httpx.Client(timeout=self._timeout) as client:
+            with httpx.Client(timeout=timeout or self._timeout) as client:
                 resp = client.post(self._base + path, json=body or {}, headers=headers)
         except httpx.HTTPError as e:
             raise AsoodeTransientError(f"asoode unreachable ({self._base}): {e}") from e
@@ -718,6 +723,33 @@ class AsoodeClient:
         body = {k: v for k, v in filters.items() if v is not None}
         lean = {"view": view} if view else {}
         return self._post_lean("/tasks/kartabl", lean, body)
+
+    # ---------- bulk import ----------
+
+    def import_validate(self, bundle: dict) -> dict:
+        """POST /import/validate - a dry run of a bundle. Writes nothing.
+
+        Answers {valid, counts, errors[], warnings[], unknownUsers,
+        existingRefs, adoptedRefs, idCollisions, blobs}; every issue carries a
+        JSON `path` into the bundle and a stable `code`.
+        """
+        return self._post("/import/validate", bundle, timeout=IMPORT_TIMEOUT) or {}
+
+    def import_start(self, bundle: dict) -> dict:
+        """POST /import - queue the import. Answers the job {id, status, phase}.
+
+        asoode refuses a bundle that validation would reject and writes
+        nothing; the write itself is one transaction on its side.
+        """
+        return self._post("/import", bundle, timeout=IMPORT_TIMEOUT) or {}
+
+    def import_job(self, job_id: str) -> dict:
+        """POST /import/job/:id - the job; `result.refs` once it succeeded."""
+        return self._post(f"/import/job/{job_id}", timeout=IMPORT_TIMEOUT) or {}
+
+    def list_workflows(self) -> list[dict]:
+        """POST /workflows/list - the automations the token can see."""
+        return self._post("/workflows/list") or []
 
     def socket_ticket(self) -> dict:
         """Exchange the PAT for a short-lived socket ticket.

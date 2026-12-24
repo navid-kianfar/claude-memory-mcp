@@ -56,6 +56,7 @@ from memory_mcp import merge_review
 from memory_mcp.db.snapshot import (
     SnapshotError,
     SnapshotVersionError,
+    local_dates_to_utc,
     read_legacy_portable,
     read_snapshot,
     snapshot_db_path,
@@ -203,7 +204,10 @@ def _read_legacy_json(snap: Path) -> tuple[dict[str, list], list[str]]:
             parse_failed.append(category)
             continue
         if isinstance(items, list):
-            categories[category] = items
+            # Written before dates were UTC, like everything in this format.
+            categories[category] = [
+                local_dates_to_utc(m) if isinstance(m, dict) else m for m in items
+            ]
         else:
             parse_failed.append(category)
     return categories, parse_failed

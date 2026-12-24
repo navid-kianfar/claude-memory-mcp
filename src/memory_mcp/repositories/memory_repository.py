@@ -10,6 +10,7 @@ from datetime import datetime
 
 from memory_mcp.db.connection import connect
 from memory_mcp.models import Memory, MemoryFilter, Pagination
+from memory_mcp.utils.clock import UTC_NOW_SQL, aware_utc, to_utc
 
 # Column order is load-bearing: every read uses this list and _row_to_memory maps
 # by position. The four approval columns are appended AT THE END (indices 17-20)
@@ -55,9 +56,9 @@ def _row_to_memory(row, include_embedding: bool = False) -> Memory:
         "related_ids": row[11] or [],
         "entities": row[12] or [],
         "access_count": row[13],
-        "expires_at": row[14],
-        "created_at": row[15],
-        "updated_at": row[16],
+        "expires_at": aware_utc(row[14]),
+        "created_at": aware_utc(row[15]),
+        "updated_at": aware_utc(row[16]),
         # Approval lifecycle (v3). Defensive length checks keep this working if a
         # caller ever passes a legacy-shaped row; approval_status never goes None
         # (the model requires a str), so a missing value reads as "approved" -
@@ -65,7 +66,7 @@ def _row_to_memory(row, include_embedding: bool = False) -> Memory:
         "created_by": row[17] if len(row) > 17 else None,
         "approval_status": row[18] if len(row) > 18 and row[18] is not None else "approved",
         "approved_by": row[19] if len(row) > 19 else None,
-        "approved_at": row[20] if len(row) > 20 else None,
+        "approved_at": aware_utc(row[20]) if len(row) > 20 else None,
         # Import adaptation gate (v4); legacy-shaped rows read as not pending.
         "pending": bool(row[21]) if len(row) > 21 and row[21] is not None else False,
     }
@@ -109,16 +110,16 @@ class MemoryRepository:
         made elsewhere in the meantime."""
         with connect(project) as conn:
             conn.execute(
-                """
+                f"""
                 INSERT INTO memories (id, category, title, content, summary, tags, metadata, embedding, status, priority, source, related_ids, entities, expires_at, created_by, approval_status, pending, approved_by, approved_at, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, current_timestamp::TIMESTAMP), COALESCE(?, current_timestamp::TIMESTAMP))
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, {UTC_NOW_SQL}), COALESCE(?, {UTC_NOW_SQL}))
                 """,
                 [
                     memory_id, category, title, content, summary, tags,
                     json.dumps(metadata) if metadata else None,
-                    embedding, status, priority, source, related_ids, entities, expires_at,
+                    embedding, status, priority, source, related_ids, entities, to_utc(expires_at),
                     created_by, approval_status, pending,
-                    approved_by, approved_at, created_at, updated_at,
+                    approved_by, to_utc(approved_at), to_utc(created_at), to_utc(updated_at),
                 ],
             )
             row = conn.execute(
@@ -203,7 +204,7 @@ class MemoryRepository:
         """Memories in a category since a cutoff. `limit=None` returns them all -
         session context must be complete, never a top-N sample."""
         clause = "LIMIT ?" if limit is not None else ""
-        params: list = [category, since]
+        params: list = [category, to_utc(since)]
         if limit is not None:
             params.append(limit)
         with connect(project) as conn:
@@ -258,7 +259,7 @@ class MemoryRepository:
             params.extend(filters.tags)
 
         if filters.status == "active":
-            conditions.append("(expires_at IS NULL OR expires_at > current_timestamp)")
+            conditions.append(f"(expires_at IS NULL OR expires_at > {UTC_NOW_SQL})")
 
         # None means "both"; False hides un-adapted imports; True shows only them.
         if filters.pending is False:
@@ -273,7 +274,7 @@ class MemoryRepository:
             if filters.status == "active":
                 conn.execute(
                     "UPDATE memories SET status = 'expired' "
-                    "WHERE expires_at IS NOT NULL AND expires_at <= current_timestamp AND status = 'active'"
+                    f"WHERE expires_at IS NOT NULL AND expires_at <= {UTC_NOW_SQL} AND status = 'active'"
                 )
 
             total = conn.execute(
@@ -405,7 +406,7 @@ class MemoryRepository:
                        array_cosine_distance(embedding, ?::FLOAT[384]) AS distance
                 FROM memories
                 WHERE status = ? AND {NOT_PENDING} {staging_clause}
-                  AND (expires_at IS NULL OR expires_at > current_timestamp)
+                  AND (expires_at IS NULL OR expires_at > {UTC_NOW_SQL})
                 ORDER BY array_cosine_distance(embedding, ?::FLOAT[384])
                 LIMIT ?
                 """,
@@ -432,8 +433,10 @@ class MemoryRepository:
 
         set_parts = [f"{k} = ?" for k in fields]
         if "updated_at" not in fields:
-            set_parts.append("updated_at = current_timestamp")
-        values = list(fields.values()) + [memory_id]
+            set_parts.append(f"updated_at = {UTC_NOW_SQL}")
+        values = [
+            to_utc(v) if isinstance(v, datetime) else v for v in fields.values()
+        ] + [memory_id]
 
         with connect(project) as conn:
             conn.execute(
@@ -457,7 +460,7 @@ class MemoryRepository:
     def soft_delete(self, project: str, memory_id: str) -> None:
         with connect(project) as conn:
             conn.execute(
-                "UPDATE memories SET status = 'archived', updated_at = current_timestamp WHERE id = ?",
+                f"UPDATE memories SET status = 'archived', updated_at = {UTC_NOW_SQL} WHERE id = ?",
                 [memory_id],
             )
 
@@ -489,7 +492,7 @@ class MemoryRepository:
                 f"""
                 SELECT {MEMORY_COLUMNS} FROM memories
                 WHERE category = '{STAGING_CATEGORY}' AND status = 'active'
-                  AND (expires_at IS NULL OR expires_at > current_timestamp)
+                  AND (expires_at IS NULL OR expires_at > {UTC_NOW_SQL})
                 ORDER BY updated_at DESC
                 LIMIT ?
                 """,
@@ -523,7 +526,7 @@ class MemoryRepository:
                 f"""
                 DELETE FROM memories
                 WHERE category = '{STAGING_CATEGORY}'
-                  AND expires_at IS NOT NULL AND expires_at <= current_timestamp
+                  AND expires_at IS NOT NULL AND expires_at <= {UTC_NOW_SQL}
                 RETURNING id
                 """
             ).fetchall()
@@ -551,6 +554,6 @@ class MemoryRepository:
     def update_embedding(self, project: str, memory_id: str, embedding: list[float]) -> None:
         with connect(project) as conn:
             conn.execute(
-                "UPDATE memories SET embedding = ?, updated_at = current_timestamp WHERE id = ?",
+                f"UPDATE memories SET embedding = ?, updated_at = {UTC_NOW_SQL} WHERE id = ?",
                 [embedding, memory_id],
             )

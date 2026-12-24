@@ -38,7 +38,9 @@ SNAPSHOT_DB_NAME = "memory.duckdb"
 
 # Bumped when the snapshot's own tables change. A snapshot stamped NEWER than
 # the reader supports is refused with a message, never half-imported.
-SNAPSHOT_SCHEMA_VERSION = 1
+# 2: every date is UTC. Version 1 held the writing machine's local time.
+SNAPSHOT_SCHEMA_VERSION = 2
+SNAPSHOT_UTC_VERSION = 2
 
 # DuckDB's default 256KB blocks give a ~525KB floor for an empty database, which
 # would make the committed snapshot bigger than the JSON it replaces. 16KB blocks

@@ -606,12 +606,12 @@ def test_v20_db_gains_the_branch_column_and_the_registry(tmp_path):
     conn = duckdb.connect(str(db))
     try:
         assert get_schema_version(conn) == 20
-        assert run_migrations(conn) == CURRENT_SCHEMA_VERSION == 21
+        assert run_migrations(conn) == CURRENT_SCHEMA_VERSION == 22
         assert conn.execute("SELECT id, state, branch FROM tasks").fetchall() == [
             ("t1", "done", None),
         ], "the existing task keeps its state and is unmarked"
         conn.execute("INSERT INTO worktrees (path, branch) VALUES ('/w', 'b')")
-        assert run_migrations(conn) == 21, "idempotent"
+        assert run_migrations(conn) == 22, "idempotent"
     finally:
         conn.close()
 

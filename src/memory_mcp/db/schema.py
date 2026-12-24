@@ -2,7 +2,7 @@
 
 import duckdb
 
-CURRENT_SCHEMA_VERSION = 21
+CURRENT_SCHEMA_VERSION = 22
 
 
 def install_vss(conn: duckdb.DuckDBPyConnection) -> None:
@@ -439,8 +439,6 @@ def create_schema(conn: duckdb.DuckDBPyConnection) -> None:
     conn.execute("CREATE INDEX IF NOT EXISTS idx_memories_status ON memories (status)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_memories_approval ON memories (approval_status)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_memories_pending ON memories (pending)")
-    conn.execute("CREATE INDEX IF NOT EXISTS idx_memories_created ON memories (created_at)")
-    conn.execute("CREATE INDEX IF NOT EXISTS idx_memories_expires ON memories (expires_at)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_provenance_memory ON provenance (memory_id)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_provenance_op ON provenance (operation)")
 
@@ -1005,6 +1003,47 @@ def get_schema_version(conn: duckdb.DuckDBPyConnection) -> int:
     return 1
 
 
+# (v22) Every date of a memory and of its audit trail.
+_UTC_COLUMNS = {
+    "memories": ("expires_at", "created_at", "updated_at", "approved_at"),
+    "provenance": ("created_at",),
+}
+
+
+def migrate_v21_to_v22(conn: duckdb.DuckDBPyConnection) -> None:
+    """Migrate v21 -> v22: memory and provenance dates from local time to UTC.
+
+    They were filled from `current_timestamp`, which a TIMESTAMP column keeps as
+    LOCAL time without saying so. Two machines in different timezones then
+    compared different clocks when deciding whose edit is newer. Task tables
+    stay local (see utils/clock.py).
+
+    Shifting twice would be as wrong as not shifting, so the rows and the stamp
+    commit together or not at all.
+
+    The two date indexes go first, and for good. DuckDB rewrites an indexed
+    column as DELETE plus INSERT, the path v19 moved `tasks` off; without them
+    this is an update in place, and a scan answers those filters as well.
+    """
+    for name in ("idx_memories_created", "idx_memories_expires"):
+        conn.execute(f"DROP INDEX IF EXISTS {name}")
+    conn.execute("BEGIN TRANSACTION")
+    try:
+        for table, wanted in _UTC_COLUMNS.items():
+            have = {r[1] for r in conn.execute(f"PRAGMA table_info('{table}')").fetchall()}
+            sets = ", ".join(
+                f"{c} = {c} AT TIME ZONE current_setting('TimeZone') AT TIME ZONE 'UTC'"
+                for c in wanted if c in have
+            )
+            if sets:
+                conn.execute(f"UPDATE {table} SET {sets}")
+        conn.execute("INSERT OR IGNORE INTO schema_version (version) VALUES (22)")
+        conn.execute("COMMIT")
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+
+
 def run_migrations(conn: duckdb.DuckDBPyConnection) -> int:
     """Apply pending migrations to an existing DB. Returns the resulting version.
 
@@ -1079,6 +1118,9 @@ def run_migrations(conn: duckdb.DuckDBPyConnection) -> int:
     if version < 21:
         migrate_v20_to_v21(conn)
         version = 21
+    if version < 22:
+        migrate_v21_to_v22(conn)
+        version = 22
     return version
 
 
